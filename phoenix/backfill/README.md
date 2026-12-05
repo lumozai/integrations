@@ -127,14 +127,14 @@ Samples (these show the ORIGINAL text; do not share this output):
 
 **How it handles each attribute:**
 
-- Every text value is scanned: inputs and outputs, message contents, tool parameters, `metadata` and other JSON values, event attributes such as exception messages, the span name and the status message. Each match becomes `[REDACTED:EMAIL_ADDRESS]` and so on. The attribute name helps detection: a card number under `payment.card_number` is found even without separators.
+- Every text value is scanned: inputs and outputs, message contents, tool parameters, `metadata` and other JSON values, `user.id` and `session.id`, event names and attributes such as exception messages, the span name and the status message. JSON-string attributes such as `metadata` are scanned after they are decoded, exactly as they will be sent. Each match becomes `[REDACTED:EMAIL_ADDRESS]` and so on. The attribute name helps detection: a card number under `payment.card_number` is found even without separators.
 - An attribute with a credential name, such as `api_key`, `password` or `token`, is removed.
 - An attribute whose name contains personal data is removed.
-- **Left as-is by default:** `user.id`, `session.id`, `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts. Add a rule in the config to change any of them.
+- **Left as-is by default:** `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts. Add a rule in the config to change any of them. If `user.id` or `session.id` are opaque IDs, add `user.id: keep`.
 
 **Hash mode.** With `--hash` (or `action: hash` in the config), each match becomes a stable code instead, such as `[REDACTED:EMAIL_ADDRESS:2a92beb963f6]`. The same value gets the same code everywhere, so traces from the same user still group together in Lumoz. API keys and other secrets are always `[REDACTED:SECRET]`.
 
-The code is keyed with a salt, taken from the first of: `REDACT_SALT`, `salt:` in the config, or `~/.lumoz/redact_salt`. If none exists, the first hashing run generates a random salt into `~/.lumoz/redact_salt`, readable only by you, and says so. Back that file up and use the same salt on every run and every machine: a different salt gives every value a different code. Keep it secret: anyone with the salt can test guesses against a code. The salt is never sent to Lumoz.
+The code is keyed with a salt, taken from the first of: `REDACT_SALT`, `salt:` in the config, or `~/.lumoz/redact_salt`. If none exists, the first hashing run generates a random salt into `~/.lumoz/redact_salt`, readable only by you, and says so. A salt file that other users can read is refused. Back that file up and use the same salt on every run and every machine: a different salt gives every value a different code. Keep it secret: anyone with the salt can test guesses against a code. The salt is never sent to Lumoz.
 
 ### Config file
 
@@ -143,7 +143,7 @@ The code is keyed with a salt, taken from the first of: `REDACT_SALT`, `salt:` i
 ```yaml
 patterns:
   - name: employee_id
-    regex: 'EMP-\d{6}'               # RE2 syntax, ignores case
+    regex: 'EMP-\d{6}'               # ignores case
 recognizers:                         # Presidio's recognizer format, for scores and deny lists
   - name: Codename recognizer
     supported_entity: CODENAME
@@ -154,11 +154,11 @@ attributes:
 action: mask                        # mask or hash for detector matches
 ```
 
-- `patterns` become placeholders named after the pattern, such as `[REDACTED:EMPLOYEE_ID]`. Regexes use [RE2 syntax](https://github.com/google/re2/wiki/Syntax), which has no backreferences or lookarounds, and ignore case.
-- `recognizers` takes [Presidio's recognizer format](https://microsoft.github.io/presidio/analyzer/adding_recognizers/): `name`, `supported_entity`, `patterns` with a `score`, and `deny_list`. Context words and languages other than English are not supported.
+- `patterns` become placeholders named after the pattern, such as `[REDACTED:EMPLOYEE_ID]`. Regexes use Python regex syntax and ignore case, as in Presidio.
+- `recognizers` takes [Presidio's recognizer format](https://microsoft.github.io/presidio/analyzer/adding_recognizers/): `name`, `supported_entity`, `patterns` with a `score`, and `deny_list`. Presidio runs them as-is. Context words and languages other than English are not supported.
 - `detectors` picks the built-in detectors: `email`, `phone`, `ip`, `credit_card`, `ssn`, `us_ids`, `india_ids`, `iban`, `crypto` and `secret`. `secret` is always on.
-- Attribute rules use `*` wildcards on the attribute name and override the detectors and the default list above. `mask` and `hash` replace the whole value with `[REDACTED:VALUE]` or `[REDACTED:VALUE:<code>]`.
-- `skip` adds attributes to leave untouched.
+- Attribute rules use `*` wildcards on the attribute name, with or without the `event.` prefix for event attributes. The first matching rule wins, and rules override the detectors and the default list above. `mask` and `hash` replace the whole value with `[REDACTED:VALUE]` or `[REDACTED:VALUE:<code>]`. Every rule except `drop` still checks the attribute name, and removes the attribute if the name contains PII.
+- `skip` adds attributes to leave untouched. Their names are still checked.
 
 ### Things to know
 
@@ -166,9 +166,10 @@ action: mask                        # mask or hash for detector matches
 - **Nothing is sent unscanned.** An attribute too large to scan (over 4 MB) is removed and listed in the report. If the span name or status message cannot be scanned, or redaction fails, the script stops rather than send the span.
 - **Past runs are not re-redacted.** Spans already sent stay as they were sent. The script records a fingerprint of the redaction settings (including the salt, never the salt itself) with the saved position and warns when they change between runs.
 - **Redacted text in JSON.** A match inside a JSON value is replaced, and the JSON stays valid.
+- **Very dense values are slow.** A single value with thousands of matches, such as a tool result listing 4,000 email addresses, takes a few seconds to redact.
 - `--show-redactions` prints the original text, except secrets, which show only their first characters. Keep that output private.
 
-Tests: `uv run --no-sync python -m unittest test_redact -v` (no network or Phoenix needed; needs the library installed).
+Tests: `uv run --no-sync python -m unittest test_redact test_otlp_redaction -v` (no network or Phoenix server needed; needs the library installed). `test_otlp_redaction` checks the serialized OTLP span and loads the Phoenix client library, which is slow on the first run.
 
 ## What is copied
 

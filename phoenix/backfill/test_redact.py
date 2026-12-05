@@ -78,9 +78,23 @@ class Detectors(unittest.TestCase):
 
 
 class Scope(unittest.TestCase):
-    def test_user_and_session_ids_left_alone_by_default(self):
-        out = Redactor().redact_span(span({"user.id": "jane@example.com", "session.id": "415-555-0132"}))
-        self.assertEqual(out["attributes"], {"user.id": "jane@example.com", "session.id": "415-555-0132"})
+    def test_user_and_session_ids_are_scanned(self):
+        out = Redactor().redact_span(span({"user.id": "jane@example.com", "session.id": "sess-123"}))
+        self.assertEqual(out["attributes"], {"user.id": "[REDACTED:EMAIL_ADDRESS]", "session.id": "sess-123"})
+
+    def test_keep_rule_for_opaque_ids(self):
+        out = Redactor(attributes={"user.id": "keep"}).redact_span(span({"user.id": "jane@example.com"}))
+        self.assertEqual(out["attributes"], {"user.id": "jane@example.com"})
+
+    def test_decoded_json_values_are_scanned_by_key(self):
+        # Phoenix decodes JSON-string attributes such as metadata before encoding; the backfill
+        # redacts that decoded form, so nested credential names and emails are handled.
+        out = Redactor().redact_span(span({"metadata": {"contact": "jane@example.com", "password": "hunter2"}}))
+        self.assertEqual(out["attributes"], {"metadata": {"contact": "[REDACTED:EMAIL_ADDRESS]"}})
+
+    def test_event_names_are_scanned(self):
+        out = Redactor().redact_span(span(events=[{"name": "failed for jane@example.com", "attributes": {}}]))
+        self.assertEqual(out["events"][0]["name"], "failed for [REDACTED:EMAIL_ADDRESS]")
 
     def test_structural_attributes_untouched(self):
         a = {"openinference.span.kind": "LLM", "llm.model_name": "a@b.com", "llm.token_count.prompt": 123,
@@ -100,8 +114,8 @@ class Scope(unittest.TestCase):
         r = Redactor()
         out = r.redact_span(span({"api_key": "abc", "jane@example.com": "x", "ok": "fine"}))["attributes"]
         self.assertEqual(out, {"ok": "fine"})
-        self.assertEqual(r.counts[("secret name", "api_key")], 1)
-        self.assertEqual(r.counts[("PII in name", "jane@example.com")], 1)
+        self.assertEqual(r.counts[("secret name", "<removed attribute name>")], 1)
+        self.assertEqual(r.counts[("PII in name", "<removed attribute name>")], 1)
 
     def test_card_found_by_attribute_name(self):
         out = Redactor().redact_span(span({"payment.card_number": "4111111111111111"}))["attributes"]
@@ -176,6 +190,11 @@ class Rules(unittest.TestCase):
         self.assertEqual(r.mode, "mask")  # detector matches are still masked
 
     def test_rule_overrides_default_skip(self):
+        r = Redactor(salt=SALT, attributes={"llm.model_name": "hash"})
+        self.assertEqual(r.redact_span(span({"llm.model_name": "m"}))["attributes"]["llm.model_name"],
+                         code("VALUE", "m"))
+
+    def test_user_id_hash_rule(self):
         r = Redactor(salt=SALT, attributes={"user.id": "hash"})
         self.assertEqual(r.redact_span(span({"user.id": "jane"}))["attributes"]["user.id"], code("VALUE", "jane"))
 
@@ -183,6 +202,27 @@ class Rules(unittest.TestCase):
         r = Redactor(salt=SALT, attributes={"obj": "hash"})
         out = r.redact_span(span({"obj": {"b": 1, "a": 2}}))["attributes"]["obj"]
         self.assertEqual(out, code("VALUE", '{"a": 2, "b": 1}'))
+
+    def test_first_matching_rule_wins_for_both_name_forms(self):
+        r = Redactor(attributes={"event.diagnostic": "drop", "*": "keep"})
+        out = r.redact_span(span(events=[{"name": "e", "attributes": {"diagnostic": "secret stuff"}}]))
+        self.assertEqual(out["events"][0]["attributes"], {})
+
+    def test_rule_order_changes_the_fingerprint(self):
+        a = Redactor(attributes={"metadata.*": "keep", "metadata.account": "mask"})
+        b = Redactor(attributes={"metadata.account": "mask", "metadata.*": "keep"})
+        self.assertEqual(a.redact_span(span({"metadata.account": "1"}))["attributes"], {"metadata.account": "1"})
+        self.assertEqual(b.redact_span(span({"metadata.account": "1"}))["attributes"],
+                         {"metadata.account": "[REDACTED:VALUE]"})
+        self.assertNotEqual(a.settings_id, b.settings_id)
+
+    def test_whole_value_rules_still_remove_names_with_pii(self):
+        for rule in ("mask", "hash", "keep"):
+            with self.subTest(rule):
+                r = Redactor(salt=SALT, attributes={"*": rule})
+                out = r.redact_span(span({"jane@example.com": "x", "ok": "y"}))["attributes"]
+                self.assertEqual(list(out), ["ok"])
+                self.assertNotIn("jane@example.com", r.report())
 
     def test_event_rules_match_with_prefix(self):
         r = Redactor(attributes={"event.exception.message": "drop"})
@@ -236,7 +276,7 @@ class Config(unittest.TestCase):
     def test_errors(self):
         for text in ["detectors: [nope]", "action: scramble", "bogus: 1", "patterns: [{name: a}]",
                      "patterns: [{name: a, regex: '('}]", "patterns: [{name: 'a b', regex: x}]",
-                     "patterns: [{name: a, regex: '(\\w)\\1'}]", "attributes: {k: explode}", "- a\n- b",
+"attributes: {k: explode}", "- a\n- b",
                      "recognizers: [{name: r, supported_entity: R, context: [x], deny_list: [y]}]"]:
             with self.subTest(text), self.assertRaises(ConfigError):
                 self.load(text)
@@ -263,8 +303,36 @@ class Config(unittest.TestCase):
         self.assertEqual(a, b)
         self.assertEqual(a, code("EMAIL_ADDRESS", "a@b.com", salt))
 
+    def test_yaml_error_does_not_quote_the_file(self):
+        with self.assertRaises(ConfigError) as ctx:
+            self.load('action: hash\nsalt: "super-secret-salt-value\n  bad: [')
+        self.assertNotIn("super-secret-salt-value", str(ctx.exception))
+        self.assertIn("line", str(ctx.exception))
+
+    def test_salt_file_readable_by_others_is_refused(self):
+        self.salt_file.write_text("loose-salt-0123456789abcdef\n")
+        os.chmod(self.salt_file, 0o644)
+        with self.assertRaises(ConfigError) as ctx:
+            self.load(hash_mode=True)
+        self.assertIn("chmod 600", str(ctx.exception))
+        self.assertNotIn("loose-salt", str(ctx.exception))
+
+    def test_empty_salt_file_is_refused(self):
+        self.salt_file.write_text("")
+        os.chmod(self.salt_file, 0o600)
+        with self.assertRaises(ConfigError):
+            self.load(hash_mode=True)
+
+    def test_generated_salt_leaves_no_temporary_files(self):
+        self.load(hash_mode=True)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["redact_salt"])
+
+    def test_default_salt_file_is_in_home(self):
+        self.assertEqual(redact.DEFAULT_SALT_FILE, Path.home() / ".lumoz" / "redact_salt")
+
     def test_salt_precedence(self):
         self.salt_file.write_text("file-salt-0123456789abcdef\n")
+        os.chmod(self.salt_file, 0o600)
         r, _ = self.load(f"action: hash\nsalt: config-salt-0123456789abcdef")
         self.assertEqual(r.redact_span(span({"k": "a@b.com"}))["attributes"]["k"],
                          code("EMAIL_ADDRESS", "a@b.com", "config-salt-0123456789abcdef"))
@@ -327,9 +395,13 @@ class Report(unittest.TestCase):
         self.assertIn("'sk-a…' -> [REDACTED:SECRET]", report)
         self.assertNotIn("abcdefghijklmnop", report)
 
-    def test_pii_in_name_sample(self):
+    def test_removed_names_are_not_labels(self):
         r = Redactor()
-        r.redact_span(span({"jane@example.com": "x"}))
+        r.redact_span(span({"jane@example.com": "x", "api_key": "y"}))
+        report = r.report()
+        self.assertNotIn("jane@example.com", report)
+        self.assertIn("<removed attribute name>", report)
+        # the sample shows the original name, like every sample, and says it was removed
         self.assertIn("'jane@example.com' -> (removed)", r.report(show_samples=True))
 
     def test_nothing_found(self):
@@ -350,6 +422,20 @@ class FailClosed(unittest.TestCase):
         with mock.patch.object(redact, "FIELD_BYTES", 3):
             with self.assertRaises(RedactionError):
                 Redactor().redact_span(span(name="a long span name"))
+
+    def test_detection_failure_on_one_attribute_stops(self):
+        from lumoz_redaction.recognizers import PatternEngine
+
+        real = PatternEngine.analyze
+
+        def failing(self, text, _key_context=""):
+            if text == "boom":
+                raise RuntimeError("analyzer failed")
+            return real(self, text, _key_context)
+
+        with mock.patch.object(PatternEngine, "analyze", failing):
+            with self.assertRaises(RedactionError):
+                Redactor().redact_span(span({"ok": "fine", "k": "boom"}))
 
     def test_library_error_raises(self):
         r = Redactor()

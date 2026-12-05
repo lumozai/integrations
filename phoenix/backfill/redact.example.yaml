@@ -7,7 +7,7 @@
 detectors: [email, phone, ssn, credit_card, ip, secret]
 
 # Your own regexes. The name appears in the placeholder: [REDACTED:EMPLOYEE_ID]
-# Regexes use RE2 syntax (no backreferences or lookarounds) and ignore case.
+# Regexes use Python regex syntax and ignore case (Presidio's defaults).
 patterns:
   - name: employee_id
     regex: 'EMP-\d{6}'
@@ -35,10 +35,10 @@ attributes:
   metadata.customer_email: drop
   metadata.account_number: hash
   llm.input_messages.*.message.content: mask   # redact every message in full
-  # user.id: hash          # user.id and session.id are left as-is unless you add a rule here
+  # user.id: keep          # user.id and session.id are scanned; keep them if they are opaque IDs
 
-# Extra attributes to leave untouched. Already skipped by default: user.id, session.id,
-# openinference.span.kind, *.mime_type, llm.model_name, llm.provider, llm.system,
+# Extra attributes to leave untouched (their names are still checked for PII). Already skipped
+# by default: openinference.span.kind, *.mime_type, llm.model_name, llm.provider, llm.system,
 # llm.finish_reason, tool.name, *.token_count.*
 skip:
   - metadata.environment

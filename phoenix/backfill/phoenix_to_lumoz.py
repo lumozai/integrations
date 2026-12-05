@@ -216,9 +216,16 @@ def _unix_nano(dt: datetime) -> int:
     return ((dt - _EPOCH) // timedelta(microseconds=1)) * 1000
 
 
-def to_otlp_span(api_span: dict[str, Any]):
-    """REST span -> OTLP Span proto, undoing the REST flattening."""
-    attributes = unflatten(load_json_strings(api_span["attributes"].items()))
+def to_otlp_span(api_span: dict[str, Any], redactor: Optional[Redactor] = None):
+    """REST span -> OTLP Span proto, undoing the REST flattening.
+
+    With a redactor, the span is redacted after Phoenix decodes its JSON-string attributes
+    (metadata, tool parameters, ...), so the scan sees exactly the values that are encoded."""
+    attributes = dict(load_json_strings(api_span["attributes"].items()))
+    if redactor:
+        api_span = redactor.redact_span({**api_span, "attributes": attributes})
+        attributes = api_span["attributes"]
+    attributes = unflatten(attributes.items())
     start, end = _dt(api_span["start_time"]), _dt(api_span["end_time"])
     span = Span(
         name=api_span["name"],
@@ -477,9 +484,7 @@ def main() -> None:
         sys.exit("--show-redactions needs --redact")
     if args.redact:
         try:
-            redactor, note = Redactor.from_config(
-                args.redact_config, salt_file=args.state_file.parent / "redact_salt", hash_mode=args.hash
-            )
+            redactor, note = Redactor.from_config(args.redact_config, hash_mode=args.hash)
         except ConfigError as e:
             sys.exit(f"Redaction config error: {e}")
         if note:
@@ -557,7 +562,7 @@ def main() -> None:
         print(f"  {'would send' if args.dry_run else 'sent'} {sent:,}{of} spans (through {last_ts})")
 
     for api_span in new_spans():
-        otlp_span = to_otlp_span(redactor.redact_span(api_span) if redactor else api_span)
+        otlp_span = to_otlp_span(api_span, redactor)
         size = otlp_span.ByteSize()
         if batch and batch_bytes + size > MAX_BATCH_BYTES:
             flush()  # flush the spans before this one; last_ts/ids_at_last still describe them

@@ -34,11 +34,9 @@ SAMPLES_PER_TYPE = 3
 FIELD_BYTES = 4_000_000
 SPAN_BYTES = 16_000_000
 
-# Attributes that are structure, not content. user.id and session.id are intentionally here:
-# they are kept as-is unless the config sets a rule for them.
+# Attributes that are structure, not content. user.id and session.id are scanned: add a `keep`
+# rule for them if they are opaque IDs.
 DEFAULT_SKIP = (
-    "user.id",
-    "session.id",
     "openinference.span.kind",
     "input.mime_type",
     "output.mime_type",
@@ -67,6 +65,8 @@ _ATTR_ACTIONS = ("drop", "mask", "hash", "keep")
 _ALLOWED_CONFIG_KEYS = {"detectors", "patterns", "recognizers", "action", "salt", "attributes", "skip"}
 _PATTERN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 SALT_MIN_BYTES = 16
+DEFAULT_SALT_FILE = Path.home() / ".lumoz" / "redact_salt"
+REMOVED_NAME = "<removed attribute name>"
 DEFAULT_PATTERN_SCORE = 0.85
 
 INSTALL_HINT = (
@@ -75,6 +75,7 @@ INSTALL_HINT = (
     "  uv pip install -e <path to mvp>/platform-services/lumoz-redaction"
 )
 
+_FAILURES = {"detection_failed", "anonymization_failed"}
 _OMISSION_LABELS = {"credential_key": "secret name", "sensitive_key": "PII in name"}
 
 
@@ -154,7 +155,17 @@ def _pattern_recognizers(patterns: Optional[list[Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def resolve_salt(config_salt: Optional[str], salt_file: Path) -> tuple[str, Optional[str]]:
+def _read_salt_file(salt_file: Path) -> str:
+    mode = salt_file.stat().st_mode
+    if mode & 0o077:
+        raise ConfigError(f"{salt_file} can be read by other users; run: chmod 600 {salt_file}")
+    salt = salt_file.read_text().strip()
+    if not salt:
+        raise ConfigError(f"{salt_file} is empty; delete it to generate a new salt")
+    return salt
+
+
+def resolve_salt(config_salt: Optional[str], salt_file: Path = DEFAULT_SALT_FILE) -> tuple[str, Optional[str]]:
     """Return (salt, note). Order: REDACT_SALT, `salt:` in the config, the salt file. If none is
     set, a random salt is generated and stored in the salt file (owner-only), so codes stay the
     same across runs. The salt itself is never printed."""
@@ -162,21 +173,28 @@ def resolve_salt(config_salt: Optional[str], salt_file: Path) -> tuple[str, Opti
     if salt:
         return salt, None
     try:
-        return salt_file.read_text().strip(), None
+        return _read_salt_file(salt_file), None
     except FileNotFoundError:
         pass
     except OSError as e:
-        raise ConfigError(f"cannot read the salt file {salt_file}: {e}") from None
+        raise ConfigError(f"cannot read the salt file {salt_file}: {e.strerror}") from None
+    # Write a complete owner-only file under a temporary name, then link it into place: the link
+    # fails if another run got there first, so a reader never sees a partial file.
     salt = secrets.token_hex(32)
+    tmp = salt_file.with_name(f".{salt_file.name}.{os.getpid()}.{secrets.token_hex(4)}")
     try:
         salt_file.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(salt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
             f.write(salt + "\n")
-    except FileExistsError:  # another run created it first
-        return salt_file.read_text().strip(), None
+        try:
+            os.link(tmp, salt_file)
+        except FileExistsError:
+            return _read_salt_file(salt_file), None
     except OSError as e:
-        raise ConfigError(f"cannot write the salt file {salt_file}: {e}") from None
+        raise ConfigError(f"cannot write the salt file {salt_file}: {e.strerror}") from None
+    finally:
+        tmp.unlink(missing_ok=True)
     return salt, (f"generated a new hashing salt in {salt_file}; back it up: "
                   "if it is lost or changed, the same value gets a different code")
 
@@ -238,7 +256,7 @@ class Redactor:
             "library": _dist_version(),
             "config": config,
             "entities": list(policy.entities),
-            "attributes": self._rules,
+            "attributes": list(self._rules.items()),  # order matters: the first match wins
             "skip": self._skip,
             # the salt itself is never stored: only a fingerprint, so a changed salt is noticed
             "salt": hashlib.sha256(b"phoenix-backfill:" + salt.encode()).hexdigest() if self.uses_hash else "",
@@ -253,15 +271,20 @@ class Redactor:
 
     @classmethod
     def from_config(
-        cls, path: Optional[Path], *, salt_file: Path, hash_mode: bool = False
+        cls, path: Optional[Path], *, salt_file: Path = DEFAULT_SALT_FILE, hash_mode: bool = False
     ) -> tuple["Redactor", Optional[str]]:
         """Build a Redactor from a YAML config (or the defaults). Returns (redactor, note)."""
         cfg: dict[str, Any] = {}
         if path is not None:
+            # Errors name the line, never quote the file: it may contain the salt.
             try:
                 cfg = yaml.safe_load(Path(path).read_text()) or {}
-            except (OSError, yaml.YAMLError) as e:
-                raise ConfigError(f"cannot read {path}: {e}") from e
+            except OSError as e:
+                raise ConfigError(f"cannot read {path}: {e.strerror}") from None
+            except yaml.YAMLError as e:
+                mark = getattr(e, "problem_mark", None)
+                where = f" at line {mark.line + 1}" if mark is not None else ""
+                raise ConfigError(f"{path}: invalid YAML{where}") from None
             if not isinstance(cfg, dict):
                 raise ConfigError(f"{path}: expected a mapping at the top level")
             extra = set(cfg) - _ALLOWED_CONFIG_KEYS
@@ -298,7 +321,11 @@ class Redactor:
             out["status_message"] = self._text(span.get("status_message") or "", "<status message>", budget)
             out["attributes"] = self._attributes(span.get("attributes") or {}, "", budget)
             out["events"] = [
-                {**e, "attributes": self._attributes(e.get("attributes") or {}, "event.", budget)}
+                {
+                    **e,
+                    "name": self._text(e.get("name") or "", "<event name>", budget),
+                    "attributes": self._attributes(e.get("attributes") or {}, "event.", budget),
+                }
                 for e in span.get("events", [])
             ]
         except RedactionError as e:
@@ -323,9 +350,10 @@ class Redactor:
         return "\n".join(lines)
 
     # -- internals --------------------------------------------------------- #
-    def _rule_for(self, key: str) -> Optional[str]:
+    def _rule_for(self, key: str, full: str) -> Optional[str]:
+        """The first rule, in config order, that matches the bare or the prefixed name."""
         for pattern, action in self._rules.items():
-            if fnmatch.fnmatchcase(key, pattern):
+            if fnmatch.fnmatchcase(key, pattern) or fnmatch.fnmatchcase(full, pattern):
                 return action
         return None
 
@@ -353,28 +381,41 @@ class Redactor:
         out: dict[str, Any] = {}
         for key, value in attrs.items():
             full = prefix + key
-            rule = self._rule_for(key) or self._rule_for(full)
+            rule = self._rule_for(key, full)
             if rule == "drop":
                 self._count("drop", full)
                 continue
-            if rule in ("mask", "hash"):
-                out[key] = self._whole(rule, value)
-                self._count(rule, full)
-                continue
-            if rule == "keep" or self._skipped(key):
-                out[key] = value
+            if rule in ("mask", "hash", "keep") or self._skipped(key):
+                # The value is not scanned, but the name still is: a name with PII is removed.
+                if self._name_has_pii(key, budget):
+                    self._count("PII in name", prefix + REMOVED_NAME)
+                    continue
+                if rule in ("mask", "hash"):
+                    out[key] = self._whole(rule, value)
+                    self._count(rule, full)
+                else:
+                    out[key] = value
                 continue
             # One entry per call, so the name is the context for its value and each attribute
             # gets its own size limit.
             entry = {key: value}
             result = self._redactor.redact_value(entry, budget=budget)
             if result.disposition != "redacted":
-                reasons = ", ".join(result.metadata["reason_codes"])
-                self._count(f"removed ({reasons})", full)
+                reasons = result.metadata["reason_codes"]
+                if set(reasons) & _FAILURES:
+                    raise RedactionError(f"attribute could not be redacted ({', '.join(reasons)})")
+                self._count(f"removed ({', '.join(reasons)})", full)  # e.g. too large to scan
                 continue
-            self._record(entry, result.metadata, full, wrapped=True)
+            removed_name = key not in result.value
+            self._record(entry, result.metadata, prefix + REMOVED_NAME if removed_name else full, wrapped=True)
             out.update(result.value)
         return out
+
+    def _name_has_pii(self, key: str, budget: Any) -> bool:
+        analysis = self._redactor.scan_text(key, budget=budget)
+        if analysis.coverage != "complete":
+            raise RedactionError(f"attribute name could not be scanned ({', '.join(analysis.reason_codes)})")
+        return bool(analysis.results)
 
     def _record(self, original: Any, metadata: dict, label: str, *, wrapped: bool) -> None:
         for omission in metadata["omissions"]:
