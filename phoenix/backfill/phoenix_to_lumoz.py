@@ -430,8 +430,10 @@ def main() -> None:
                     "Default: prompted when interactive, else left blank")
     ap.add_argument("--list-frameworks", action="store_true", help="print valid --framework names and exit")
     ap.add_argument("--allow-unknown-framework", action="store_true", help="accept a --framework not in the list")
-    ap.add_argument("--redact", action="store_true", help="redact PII (emails, phones, cards, IPs, IDs, keys) before sending;\n"
-                    "set REDACT_SALT (16+ bytes) to replace each value with a stable hashed code instead")
+    ap.add_argument("--redact", action="store_true", help="redact PII (emails, phones, cards, IPs, IDs, keys) before sending")
+    ap.add_argument("--redact-config", type=Path, help="YAML with custom patterns / per-attribute rules; implies --redact")
+    ap.add_argument("--hash", action="store_true", help="replace each match with a stable hashed code instead of a\n"
+                    "placeholder; implies --redact. Salt: REDACT_SALT, the config, or ~/.lumoz/redact_salt")
     ap.add_argument("--show-redactions", action="store_true", help="print what was redacted, with samples of the ORIGINAL text")
     ap.add_argument("--endpoint", default=os.environ.get("OTEL_ENDPOINT", DEFAULT_LUMOZ_ENDPOINT))
     ap.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
@@ -466,6 +468,8 @@ def main() -> None:
     if args.framework is None and interactive:
         args.framework = choose_framework()  # offer the list
 
+    if args.redact_config or args.hash:
+        args.redact = True
     if interactive and not args.redact:
         args.redact = confirm("Redact PII before sending?", default=False)
     redactor: Optional[Redactor] = None
@@ -473,9 +477,13 @@ def main() -> None:
         sys.exit("--show-redactions needs --redact")
     if args.redact:
         try:
-            redactor = Redactor(salt=os.environ.get("REDACT_SALT"))
+            redactor, note = Redactor.from_config(
+                args.redact_config, salt_file=args.state_file.parent / "redact_salt", hash_mode=args.hash
+            )
         except ConfigError as e:
-            sys.exit(f"Redaction setup error: {e}")
+            sys.exit(f"Redaction config error: {e}")
+        if note:
+            print(f"  note: {note}")
     redaction_id = redactor.settings_id if redactor else None
     print(f"PII redaction: {f'on ({redactor.mode}, settings {redaction_id})' if redactor else 'off'}")
 

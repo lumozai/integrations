@@ -21,7 +21,7 @@ cp .env.example .env    # then fill in your keys
 | `PHOENIX_API_KEY` | no | Only if your Phoenix server requires authentication |
 | `PHOENIX_COLLECTOR_ENDPOINT` | no | Phoenix URL. Default `http://localhost:6006` |
 | `OTEL_ENDPOINT` | no | Lumoz ingest endpoint. Default `https://api.lumoz.ai/proxy/v1/traces` |
-| `REDACT_SALT` | no | With `--redact`, replace each value with a stable hashed code instead of a fixed placeholder. At least 16 bytes; keep it secret (see [Redacting PII](#redacting-pii)) |
+| `REDACT_SALT` | no | Salt for `hash` redaction, at least 16 bytes. Default: generated once in `~/.lumoz/redact_salt` (see [Redacting PII](#redacting-pii)) |
 
 Values set in your shell override `.env`. Not sure your key and network work? Run [`connectivity/test_connectivity.py`](../../connectivity) first.
 
@@ -74,6 +74,8 @@ Try `--dry-run` first to read and convert without sending anything.
 | `--framework` | none | Library that produced the spans, e.g. `langchain`, `openai`, `google_adk`. See `--list-frameworks` |
 | `--allow-unknown-framework` | off | Accept a `--framework` that is not in the list |
 | `--redact` | off | Redact PII before sending. See [Redacting PII](#redacting-pii) |
+| `--redact-config` | none | YAML with custom patterns and per-attribute rules; implies `--redact` |
+| `--hash` | off | Replace matches with stable hashed codes instead of placeholders; implies `--redact` |
 | `--show-redactions` | off | Print what was redacted, with samples of the **original** text |
 | `--ignore-watermark` | off | Re-read the whole `--days` window instead of resuming |
 | `--dry-run` | off | Read and convert only; sends nothing and keeps the watermark |
@@ -125,16 +127,38 @@ Samples (these show the ORIGINAL text; do not share this output):
 
 **How it handles each attribute:**
 
-- Every text value is scanned: inputs and outputs, message contents, tool parameters, `metadata` and other JSON values, `user.id` and `session.id`, event attributes such as exception messages, the span name and the status message. Each match becomes `[REDACTED:EMAIL_ADDRESS]` and so on. The attribute name helps detection: a card number under `payment.card_number` is found even without separators.
+- Every text value is scanned: inputs and outputs, message contents, tool parameters, `metadata` and other JSON values, event attributes such as exception messages, the span name and the status message. Each match becomes `[REDACTED:EMAIL_ADDRESS]` and so on. The attribute name helps detection: a card number under `payment.card_number` is found even without separators.
 - An attribute with a credential name, such as `api_key`, `password` or `token`, is removed.
 - An attribute whose name contains personal data is removed.
-- Left as-is: `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts.
+- **Left as-is by default:** `user.id`, `session.id`, `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts. Add a rule in the config to change any of them.
 
-**Hash mode.** Set `REDACT_SALT` to a secret of at least 16 bytes, and each value becomes a stable code instead, such as `[REDACTED:EMAIL_ADDRESS:2a92beb963f6]`. The same value gets the same code everywhere, so traces from the same user still group together in Lumoz. Keep the salt secret and use the same one on every run: anyone with the salt can test guesses against a code. API keys and other secrets are always `[REDACTED:SECRET]`.
+**Hash mode.** With `--hash` (or `action: hash` in the config), each match becomes a stable code instead, such as `[REDACTED:EMAIL_ADDRESS:2a92beb963f6]`. The same value gets the same code everywhere, so traces from the same user still group together in Lumoz. API keys and other secrets are always `[REDACTED:SECRET]`.
 
-```bash
-REDACT_SALT="$(openssl rand -hex 32)"   # generate once, then store it, e.g. in .env
+The code is keyed with a salt, taken from the first of: `REDACT_SALT`, `salt:` in the config, or `~/.lumoz/redact_salt`. If none exists, the first hashing run generates a random salt into `~/.lumoz/redact_salt`, readable only by you, and says so. Back that file up and use the same salt on every run and every machine: a different salt gives every value a different code. Keep it secret: anyone with the salt can test guesses against a code. The salt is never sent to Lumoz.
+
+### Config file
+
+`--redact-config redact.yaml` lets you add your own patterns, turn detectors off, and set rules for specific attributes. See [`redact.example.yaml`](redact.example.yaml):
+
+```yaml
+patterns:
+  - name: employee_id
+    regex: 'EMP-\d{6}'               # RE2 syntax, ignores case
+recognizers:                         # Presidio's recognizer format, for scores and deny lists
+  - name: Codename recognizer
+    supported_entity: CODENAME
+    deny_list: [Project Phoenix]
+attributes:
+  metadata.customer_email: drop     # drop | mask | hash | keep
+  metadata.account_number: hash
+action: mask                        # mask or hash for detector matches
 ```
+
+- `patterns` become placeholders named after the pattern, such as `[REDACTED:EMPLOYEE_ID]`. Regexes use [RE2 syntax](https://github.com/google/re2/wiki/Syntax), which has no backreferences or lookarounds, and ignore case.
+- `recognizers` takes [Presidio's recognizer format](https://microsoft.github.io/presidio/analyzer/adding_recognizers/): `name`, `supported_entity`, `patterns` with a `score`, and `deny_list`. Context words and languages other than English are not supported.
+- `detectors` picks the built-in detectors: `email`, `phone`, `ip`, `credit_card`, `ssn`, `us_ids`, `india_ids`, `iban`, `crypto` and `secret`. `secret` is always on.
+- Attribute rules use `*` wildcards on the attribute name and override the detectors and the default list above. `mask` and `hash` replace the whole value with `[REDACTED:VALUE]` or `[REDACTED:VALUE:<code>]`.
+- `skip` adds attributes to leave untouched.
 
 ### Things to know
 

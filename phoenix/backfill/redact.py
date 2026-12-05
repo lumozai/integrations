@@ -2,15 +2,16 @@
 
 Uses the lumoz-redaction library. Best-effort pattern matching, not a compliance guarantee: it
 finds emails, phone numbers, IP addresses, payment cards, US and Indian ID numbers, bank and
-crypto identifiers, API keys and private keys. It does not find names or street addresses.
-Review a `--show-redactions` sample on your own data.
+crypto identifiers, API keys and private keys, plus any patterns you add. It does not find names
+or street addresses. Review a `--show-redactions` sample on your own data.
 
-Each attribute is redacted on its own, with its name as context:
-  * a structural attribute in SKIP (span kind, MIME types, model name, token counts) is kept as-is;
-  * an attribute with a credential name (api_key, password, token, ...) is removed;
-  * an attribute whose name contains PII is removed;
-  * every other value is scanned, including JSON values, and each match is replaced.
-An attribute that cannot be scanned completely is removed, never sent unscanned.
+Rules, in order of precedence for each attribute:
+  1. `attributes` in the config (glob on the attribute key): drop | mask | hash | keep
+  2. built-in skip list (+ `skip` in the config): left untouched
+  3. otherwise the value is scanned with the enabled detectors and your patterns, with the
+     attribute name as context. An attribute with a credential name (api_key, password, ...) or
+     with PII in its name is removed. An attribute that cannot be scanned completely is removed,
+     never sent unscanned.
 """
 
 from __future__ import annotations
@@ -18,19 +19,26 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import os
 import re
+import secrets
 from collections import Counter
+from pathlib import Path
 from typing import Any, Optional
 
+import yaml
+
 SAMPLES_PER_TYPE = 3
-SALT_MIN_BYTES = 16
 
 # Large LLM inputs and outputs are common, so allow up to 4 MB per attribute and 16 MB per span.
 FIELD_BYTES = 4_000_000
 SPAN_BYTES = 16_000_000
 
-# Attributes that are structure, not content.
-SKIP = (
+# Attributes that are structure, not content. user.id and session.id are intentionally here:
+# they are kept as-is unless the config sets a rule for them.
+DEFAULT_SKIP = (
+    "user.id",
+    "session.id",
     "openinference.span.kind",
     "input.mime_type",
     "output.mime_type",
@@ -41,6 +49,25 @@ SKIP = (
     "tool.name",
     "*.token_count.*",
 )
+
+# Detector names in the config -> library entity types. Library entity names are accepted too.
+DETECTORS = {
+    "email": ("EMAIL_ADDRESS",),
+    "phone": ("PHONE_NUMBER",),
+    "ip": ("IP_ADDRESS",),
+    "credit_card": ("CREDIT_CARD",),
+    "ssn": ("US_SSN",),
+    "secret": ("SECRET",),
+    "us_ids": ("US_ITIN", "US_PASSPORT", "US_DRIVER_LICENSE", "US_BANK_NUMBER"),
+    "india_ids": ("IN_PAN", "IN_GSTIN", "IN_PASSPORT"),
+    "iban": ("IBAN_CODE",),
+    "crypto": ("CRYPTO",),
+}
+_ATTR_ACTIONS = ("drop", "mask", "hash", "keep")
+_ALLOWED_CONFIG_KEYS = {"detectors", "patterns", "recognizers", "action", "salt", "attributes", "skip"}
+_PATTERN_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
+SALT_MIN_BYTES = 16
+DEFAULT_PATTERN_SCORE = 0.85
 
 INSTALL_HINT = (
     "Redaction needs the lumoz-redaction library, which is not published yet. Install it into this "
@@ -89,34 +116,176 @@ def _shown(entity: str, original: str) -> str:
     return repr(original)
 
 
+def _entities(detectors: Optional[list[Any]]) -> Optional[list[str]]:
+    """Map config detector names to library entity types. SECRET is always on."""
+    if detectors is None:
+        return None
+    if not isinstance(detectors, list):
+        raise ConfigError("detectors must be a list")
+    out: list[str] = []
+    for d in detectors:
+        if isinstance(d, str) and d in DETECTORS:
+            out.extend(DETECTORS[d])
+        elif isinstance(d, str) and d.isupper():
+            out.append(d)
+        else:
+            raise ConfigError(f"unknown detector {d!r}; valid: {', '.join(DETECTORS)} or a library entity type")
+    if "SECRET" not in out:
+        out.append("SECRET")
+    return list(dict.fromkeys(out))
+
+
+def _pattern_recognizers(patterns: Optional[list[Any]]) -> list[dict[str, Any]]:
+    """Short form `{name, regex[, score]}` -> a Presidio-style recognizer for entity NAME."""
+    out = []
+    if not isinstance(patterns or [], list):
+        raise ConfigError("patterns must be a list")
+    for p in patterns or []:
+        if not isinstance(p, dict) or not p.get("name") or not p.get("regex") or set(p) - {"name", "regex", "score"}:
+            raise ConfigError("each pattern needs 'name' and 'regex' (and optionally 'score')")
+        name = str(p["name"])
+        if not _PATTERN_NAME.fullmatch(name):
+            raise ConfigError(f"pattern {name!r}: name must be letters, digits and underscores, starting with a letter")
+        out.append({
+            "name": f"pattern {name}",
+            "supported_entity": name.upper(),
+            "patterns": [{"name": name, "regex": p["regex"], "score": p.get("score", DEFAULT_PATTERN_SCORE)}],
+        })
+    return out
+
+
+def resolve_salt(config_salt: Optional[str], salt_file: Path) -> tuple[str, Optional[str]]:
+    """Return (salt, note). Order: REDACT_SALT, `salt:` in the config, the salt file. If none is
+    set, a random salt is generated and stored in the salt file (owner-only), so codes stay the
+    same across runs. The salt itself is never printed."""
+    salt = os.environ.get("REDACT_SALT") or config_salt
+    if salt:
+        return salt, None
+    try:
+        return salt_file.read_text().strip(), None
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise ConfigError(f"cannot read the salt file {salt_file}: {e}") from None
+    salt = secrets.token_hex(32)
+    try:
+        salt_file.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(salt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(salt + "\n")
+    except FileExistsError:  # another run created it first
+        return salt_file.read_text().strip(), None
+    except OSError as e:
+        raise ConfigError(f"cannot write the salt file {salt_file}: {e}") from None
+    return salt, (f"generated a new hashing salt in {salt_file}; back it up: "
+                  "if it is lost or changed, the same value gets a different code")
+
+
 class Redactor:
-    def __init__(self, salt: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        detectors: Optional[list[Any]] = None,
+        patterns: Optional[list[dict[str, Any]]] = None,
+        recognizers: Optional[list[dict[str, Any]]] = None,
+        action: str = "mask",
+        salt: Optional[str] = None,
+        attributes: Optional[dict[str, str]] = None,
+        skip: Optional[list[str]] = None,
+    ) -> None:
         try:
             import lumoz_redaction
         except ImportError:
             raise ConfigError(INSTALL_HINT) from None
         self._lib = lumoz_redaction
-        salt = salt or None
-        self.mode = "hash" if salt else "mask"
+        if action not in ("mask", "hash"):
+            raise ConfigError("action must be 'mask' or 'hash'")
+        self._rules = dict(attributes or {})
+        bad = {k: v for k, v in self._rules.items() if v not in _ATTR_ACTIONS}
+        if bad:
+            raise ConfigError(f"attribute actions must be one of {_ATTR_ACTIONS}: {bad}")
+        if not isinstance(skip or [], list):
+            raise ConfigError("skip must be a list")
+        self._skip = list(DEFAULT_SKIP) + list(skip or [])
+        self.uses_hash = action == "hash" or "hash" in self._rules.values()
+        if self.uses_hash and not salt:
+            raise ConfigError("hashing needs a salt")
+        if salt and len(salt.encode("utf-8", "replace")) < SALT_MIN_BYTES:
+            raise ConfigError(f"the salt must be at least {SALT_MIN_BYTES} bytes")
+        if recognizers is not None and not isinstance(recognizers, list):
+            raise ConfigError("recognizers must be a list")
+        config: dict[str, Any] = {
+            "action": action,
+            "recognizers": _pattern_recognizers(patterns) + list(recognizers or []),
+        }
+        entities = _entities(detectors)
+        if entities is not None:
+            config["entities"] = entities
         try:
             self._redactor = lumoz_redaction.Redactor.from_config(
-                {"action": self.mode}, hash_salt=salt
+                config, hash_salt=salt if action == "hash" else None
+            )
+            # Whole-value `hash` rules need a hashing redactor even when matches are masked.
+            self._hasher = (
+                self._redactor if action == "hash"
+                else lumoz_redaction.Redactor.from_config({"action": "hash"}, hash_salt=salt)
+                if self.uses_hash else None
             )
         except lumoz_redaction.ConfigError as e:
-            raise ConfigError(f"REDACT_SALT: {e}") from None
+            raise ConfigError(str(e)) from None
+        self.mode = action
         policy = self._redactor.policy
         settings = {
             "library": _dist_version(),
-            "policy": [policy.version, list(policy.entities), policy.min_score, policy.action],
-            "skip": list(SKIP),
+            "config": config,
+            "entities": list(policy.entities),
+            "attributes": self._rules,
+            "skip": self._skip,
             # the salt itself is never stored: only a fingerprint, so a changed salt is noticed
-            "salt": hashlib.sha256(b"phoenix-backfill:" + salt.encode()).hexdigest() if salt else "",
+            "salt": hashlib.sha256(b"phoenix-backfill:" + salt.encode()).hexdigest() if self.uses_hash else "",
         }
-        self.settings_id = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()[:12]
+        self.settings_id = hashlib.sha256(
+            json.dumps(settings, sort_keys=True, default=str).encode()
+        ).hexdigest()[:12]
         self.counts: Counter[tuple[str, str]] = Counter()  # (what, generalized attribute)
         self.samples: dict[str, list[tuple[str, str, str]]] = {}
         self.spans_touched = 0
         self.values_redacted = 0
+
+    @classmethod
+    def from_config(
+        cls, path: Optional[Path], *, salt_file: Path, hash_mode: bool = False
+    ) -> tuple["Redactor", Optional[str]]:
+        """Build a Redactor from a YAML config (or the defaults). Returns (redactor, note)."""
+        cfg: dict[str, Any] = {}
+        if path is not None:
+            try:
+                cfg = yaml.safe_load(Path(path).read_text()) or {}
+            except (OSError, yaml.YAMLError) as e:
+                raise ConfigError(f"cannot read {path}: {e}") from e
+            if not isinstance(cfg, dict):
+                raise ConfigError(f"{path}: expected a mapping at the top level")
+            extra = set(cfg) - _ALLOWED_CONFIG_KEYS
+            if extra:
+                raise ConfigError(f"{path}: unknown key(s) {sorted(extra)}; allowed: {sorted(_ALLOWED_CONFIG_KEYS)}")
+        action = "hash" if hash_mode else cfg.get("action", "mask")
+        attributes = cfg.get("attributes")
+        if attributes is not None and not isinstance(attributes, dict):
+            raise ConfigError("attributes must be a mapping of attribute pattern to action")
+        needs_salt = action == "hash" or "hash" in (attributes or {}).values()
+        salt, note = (None, None)
+        if needs_salt:
+            config_salt = cfg.get("salt")
+            salt, note = resolve_salt(str(config_salt) if config_salt else None, salt_file)
+        redactor = cls(
+            detectors=cfg.get("detectors"),
+            patterns=cfg.get("patterns"),
+            recognizers=cfg.get("recognizers"),
+            action=action,
+            salt=salt,
+            attributes=attributes,
+            skip=cfg.get("skip"),
+        )
+        return redactor, note
 
     # -- public ------------------------------------------------------------ #
     def redact_span(self, span: dict[str, Any]) -> dict[str, Any]:
@@ -154,6 +323,15 @@ class Redactor:
         return "\n".join(lines)
 
     # -- internals --------------------------------------------------------- #
+    def _rule_for(self, key: str) -> Optional[str]:
+        for pattern, action in self._rules.items():
+            if fnmatch.fnmatchcase(key, pattern):
+                return action
+        return None
+
+    def _skipped(self, key: str) -> bool:
+        return any(fnmatch.fnmatchcase(key, p) for p in self._skip)
+
     def _text(self, text: str, label: str, budget: Any) -> str:
         if not text:
             return text
@@ -165,11 +343,25 @@ class Redactor:
         self._record(text, result.metadata, label, wrapped=False)
         return result.value
 
+    def _whole(self, rule: str, value: Any) -> str:
+        text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+        if rule == "hash":
+            return self._hasher.placeholder("VALUE", text)
+        return "[REDACTED:VALUE]"
+
     def _attributes(self, attrs: dict[str, Any], prefix: str, budget: Any) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, value in attrs.items():
             full = prefix + key
-            if any(fnmatch.fnmatchcase(key, p) for p in SKIP):
+            rule = self._rule_for(key) or self._rule_for(full)
+            if rule == "drop":
+                self._count("drop", full)
+                continue
+            if rule in ("mask", "hash"):
+                out[key] = self._whole(rule, value)
+                self._count(rule, full)
+                continue
+            if rule == "keep" or self._skipped(key):
                 out[key] = value
                 continue
             # One entry per call, so the name is the context for its value and each attribute

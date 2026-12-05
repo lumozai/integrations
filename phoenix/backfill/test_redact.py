@@ -6,7 +6,11 @@ Needs the lumoz-redaction library in the environment (see README, Redacting PII)
 import copy
 import hashlib
 import hmac
+import os
+import stat
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 import redact
@@ -74,9 +78,9 @@ class Detectors(unittest.TestCase):
 
 
 class Scope(unittest.TestCase):
-    def test_user_and_session_ids_are_scanned(self):
-        out = Redactor().redact_span(span({"user.id": "jane@example.com", "session.id": "abc-123"}))
-        self.assertEqual(out["attributes"], {"user.id": "[REDACTED:EMAIL_ADDRESS]", "session.id": "abc-123"})
+    def test_user_and_session_ids_left_alone_by_default(self):
+        out = Redactor().redact_span(span({"user.id": "jane@example.com", "session.id": "415-555-0132"}))
+        self.assertEqual(out["attributes"], {"user.id": "jane@example.com", "session.id": "415-555-0132"})
 
     def test_structural_attributes_untouched(self):
         a = {"openinference.span.kind": "LLM", "llm.model_name": "a@b.com", "llm.token_count.prompt": 123,
@@ -123,38 +127,168 @@ class Scope(unittest.TestCase):
 
 
 class Hashing(unittest.TestCase):
-    def test_salt_turns_on_hash_mode(self):
-        r = Redactor(salt=SALT)
+    def test_hash_action(self):
+        r = Redactor(action="hash", salt=SALT)
         self.assertEqual(r.mode, "hash")
         out = r.redact_span(span({"input.value": "from a@b.com"}))["attributes"]["input.value"]
         self.assertEqual(out, f"from {code('EMAIL_ADDRESS', 'a@b.com')}")
 
     def test_stable_and_salted(self):
-        a = Redactor(salt=SALT).redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
-        b = Redactor(salt=SALT).redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
-        c = Redactor(salt=SALT + "x").redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
+        a = Redactor(action="hash", salt=SALT).redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
+        b = Redactor(action="hash", salt=SALT).redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
+        c = Redactor(action="hash", salt=SALT + "x").redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
         self.assertEqual(a, b)
         self.assertNotEqual(a, c)
 
     def test_secrets_stay_masked(self):
-        out = Redactor(salt=SALT).redact_span(span({"k": "key sk-ant-api03-abcdefghijklmnopqrstuvwx"}))
+        out = Redactor(action="hash", salt=SALT).redact_span(span({"k": "key sk-ant-api03-abcdefghijklmnopqrstuvwx"}))
         self.assertEqual(out["attributes"]["k"], "key [REDACTED:SECRET]")
 
-    def test_no_salt_or_empty_salt_is_mask(self):
+    def test_hash_without_salt_is_rejected(self):
         self.assertEqual(Redactor().mode, "mask")
-        self.assertEqual(Redactor(salt="").mode, "mask")
+        with self.assertRaises(ConfigError):
+            Redactor(action="hash")
 
     def test_short_salt_is_rejected_without_echoing_it(self):
         with self.assertRaises(ConfigError) as ctx:
-            Redactor(salt="shortsalt")
+            Redactor(action="hash", salt="shortsalt")
         self.assertIn("16 bytes", str(ctx.exception))
         self.assertNotIn("shortsalt", str(ctx.exception))
 
     def test_settings_id(self):
         self.assertEqual(Redactor().settings_id, Redactor().settings_id)
-        self.assertNotEqual(Redactor().settings_id, Redactor(salt=SALT).settings_id)
-        self.assertNotEqual(Redactor(salt=SALT).settings_id, Redactor(salt=SALT + "x").settings_id)
-        self.assertNotIn(SALT, Redactor(salt=SALT).settings_id)
+        self.assertNotEqual(Redactor().settings_id, Redactor(action="hash", salt=SALT).settings_id)
+        self.assertNotEqual(Redactor(action="hash", salt=SALT).settings_id, Redactor(action="hash", salt=SALT + "x").settings_id)
+        self.assertNotIn(SALT, Redactor(action="hash", salt=SALT).settings_id)
+
+
+class Rules(unittest.TestCase):
+    def test_drop_mask_hash_keep(self):
+        r = Redactor(salt=SALT, attributes={"metadata.email": "drop", "metadata.acct": "hash",
+                                            "metadata.note": "mask", "input.value": "keep"})
+        out = r.redact_span(span({"metadata.email": "x", "metadata.acct": "A-1", "metadata.note": "hi",
+                                  "input.value": "a@b.com", "other": "ok"}))["attributes"]
+        self.assertNotIn("metadata.email", out)
+        self.assertEqual(out["metadata.acct"], code("VALUE", "A-1"))
+        self.assertEqual(out["metadata.note"], "[REDACTED:VALUE]")
+        self.assertEqual(out["input.value"], "a@b.com")  # keep wins over detectors
+        self.assertEqual(out["other"], "ok")
+        self.assertEqual(r.mode, "mask")  # detector matches are still masked
+
+    def test_rule_overrides_default_skip(self):
+        r = Redactor(salt=SALT, attributes={"user.id": "hash"})
+        self.assertEqual(r.redact_span(span({"user.id": "jane"}))["attributes"]["user.id"], code("VALUE", "jane"))
+
+    def test_hash_rule_on_json_value(self):
+        r = Redactor(salt=SALT, attributes={"obj": "hash"})
+        out = r.redact_span(span({"obj": {"b": 1, "a": 2}}))["attributes"]["obj"]
+        self.assertEqual(out, code("VALUE", '{"a": 2, "b": 1}'))
+
+    def test_event_rules_match_with_prefix(self):
+        r = Redactor(attributes={"event.exception.message": "drop"})
+        out = r.redact_span(span(events=[{"name": "e", "attributes": {"exception.message": "x", "k": "ok"}}]))
+        self.assertEqual(out["events"][0]["attributes"], {"k": "ok"})
+
+    def test_custom_pattern_and_detector_subset(self):
+        r = Redactor(detectors=[], patterns=[{"name": "employee_id", "regex": r"EMP-\d{6}"}])
+        out = r.redact_span(span({"k": "EMP-123456 a@b.com 415-555-0132"}))["attributes"]["k"]
+        self.assertEqual(out, "[REDACTED:EMPLOYEE_ID] a@b.com 415-555-0132")
+
+    def test_secret_detector_cannot_be_turned_off(self):
+        r = Redactor(detectors=["email"])
+        out = r.redact_span(span({"k": "key sk-ant-api03-abcdefghijklmnopqrstuvwx 415-555-0132"}))
+        self.assertEqual(out["attributes"]["k"], "key [REDACTED:SECRET] 415-555-0132")
+
+    def test_presidio_style_recognizer_with_deny_list(self):
+        r = Redactor(recognizers=[{"name": "Codenames", "supported_entity": "CODENAME",
+                                   "deny_list": ["Project Phoenix"]}])
+        out = r.redact_span(span({"k": "about project phoenix today"}))["attributes"]["k"]
+        self.assertEqual(out, "about [REDACTED:CODENAME] today")
+
+    def test_extra_skip(self):
+        r = Redactor(skip=["metadata.env"])
+        self.assertEqual(r.redact_span(span({"metadata.env": "a@b.com"}))["attributes"]["metadata.env"], "a@b.com")
+
+
+class Config(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.salt_file = self.dir / "redact_salt"
+        env = mock.patch.dict(os.environ, {}, clear=False)
+        env.start()
+        os.environ.pop("REDACT_SALT", None)
+        self.addCleanup(env.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def load(self, text=None, **kw):
+        path = None
+        if text is not None:
+            path = self.dir / "c.yaml"
+            path.write_text(text)
+        return Redactor.from_config(path, salt_file=self.salt_file, **kw)
+
+    def test_example_file_loads(self):
+        r, _ = Redactor.from_config(Path(__file__).parent / "redact.example.yaml", salt_file=self.salt_file)
+        out = r.redact_span(span({"metadata.customer_email": "a@b.com", "x": "EMP-123456 and Bluebird"}))
+        self.assertEqual(out["attributes"], {"x": "[REDACTED:EMPLOYEE_ID] and [REDACTED:CODENAME]"})
+
+    def test_errors(self):
+        for text in ["detectors: [nope]", "action: scramble", "bogus: 1", "patterns: [{name: a}]",
+                     "patterns: [{name: a, regex: '('}]", "patterns: [{name: 'a b', regex: x}]",
+                     "patterns: [{name: a, regex: '(\\w)\\1'}]", "attributes: {k: explode}", "- a\n- b",
+                     "recognizers: [{name: r, supported_entity: R, context: [x], deny_list: [y]}]"]:
+            with self.subTest(text), self.assertRaises(ConfigError):
+                self.load(text)
+
+    def test_missing_file(self):
+        with self.assertRaises(ConfigError):
+            Redactor.from_config(Path("/nonexistent/redact.yaml"), salt_file=self.salt_file)
+
+    def test_no_salt_needed_for_mask(self):
+        r, note = self.load()
+        self.assertEqual((r.mode, note), ("mask", None))
+        self.assertFalse(self.salt_file.exists())
+
+    def test_salt_file_is_generated_once_and_private(self):
+        r1, note = self.load(hash_mode=True)
+        self.assertIn(str(self.salt_file), note)
+        self.assertEqual(stat.S_IMODE(self.salt_file.stat().st_mode), 0o600)
+        salt = self.salt_file.read_text().strip()
+        self.assertNotIn(salt, note)
+        r2, note2 = self.load(hash_mode=True)
+        self.assertIsNone(note2)
+        a = r1.redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
+        b = r2.redact_span(span({"k": "a@b.com"}))["attributes"]["k"]
+        self.assertEqual(a, b)
+        self.assertEqual(a, code("EMAIL_ADDRESS", "a@b.com", salt))
+
+    def test_salt_precedence(self):
+        self.salt_file.write_text("file-salt-0123456789abcdef\n")
+        r, _ = self.load(f"action: hash\nsalt: config-salt-0123456789abcdef")
+        self.assertEqual(r.redact_span(span({"k": "a@b.com"}))["attributes"]["k"],
+                         code("EMAIL_ADDRESS", "a@b.com", "config-salt-0123456789abcdef"))
+        os.environ["REDACT_SALT"] = SALT
+        r, _ = self.load(f"action: hash\nsalt: config-salt-0123456789abcdef")
+        self.assertEqual(r.redact_span(span({"k": "a@b.com"}))["attributes"]["k"], code("EMAIL_ADDRESS", "a@b.com"))
+        del os.environ["REDACT_SALT"]
+        r, _ = self.load("action: hash")
+        self.assertEqual(r.redact_span(span({"k": "a@b.com"}))["attributes"]["k"],
+                         code("EMAIL_ADDRESS", "a@b.com", "file-salt-0123456789abcdef"))
+
+    def test_hash_rule_alone_needs_salt(self):
+        r, note = self.load("attributes: {k: hash}")
+        self.assertTrue(self.salt_file.exists())
+        self.assertEqual(r.mode, "mask")
+
+    def test_settings_id_changes_with_rules_and_salt(self):
+        base = Redactor().settings_id
+        self.assertEqual(base, Redactor().settings_id)
+        self.assertNotEqual(base, Redactor(detectors=["email"]).settings_id)
+        self.assertNotEqual(base, Redactor(attributes={"k": "drop"}).settings_id)
+        self.assertNotEqual(base, Redactor(patterns=[{"name": "a", "regex": "x"}]).settings_id)
+        self.assertNotEqual(Redactor(action="hash", salt=SALT).settings_id,
+                            Redactor(action="hash", salt=SALT + "x").settings_id)
 
 
 class Report(unittest.TestCase):
@@ -175,7 +309,7 @@ class Report(unittest.TestCase):
         self.assertNotIn("a@b.com", r.report(show_samples=False))
 
     def test_samples_in_hash_mode_show_the_code(self):
-        r = Redactor(salt=SALT)
+        r = Redactor(action="hash", salt=SALT)
         r.redact_span(span({"input.value": "hi a@b.com"}))
         self.assertIn(f"'a@b.com' -> {code('EMAIL_ADDRESS', 'a@b.com')}", r.report(show_samples=True))
 
