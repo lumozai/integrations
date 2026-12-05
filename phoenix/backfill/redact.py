@@ -77,6 +77,7 @@ INSTALL_HINT = (
 
 _FAILURES = {"detection_failed", "anonymization_failed"}
 _OMISSION_LABELS = {"credential_key": "secret name", "sensitive_key": "PII in name"}
+_OMIT_ATTRIBUTE = object()
 
 
 class RedactionError(Exception):
@@ -350,12 +351,16 @@ class Redactor:
         return "\n".join(lines)
 
     # -- internals --------------------------------------------------------- #
-    def _rule_for(self, key: str, full: str) -> Optional[str]:
-        """The first rule, in config order, that matches the bare or the prefixed name."""
-        for pattern, action in self._rules.items():
-            if fnmatch.fnmatchcase(key, pattern) or fnmatch.fnmatchcase(full, pattern):
-                return action
-        return None
+    def _rule_for(
+        self, path: str, prefix: str, inherited_keep: int | None,
+    ) -> tuple[int | None, str | None]:
+        """Match the path with or without the event prefix, in configuration order."""
+        for index, (pattern, action) in enumerate(self._rules.items()):
+            if inherited_keep is not None and index >= inherited_keep:
+                return inherited_keep, "keep"
+            if fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(prefix + path, pattern):
+                return index, action
+        return None, None
 
     def _skipped(self, key: str) -> bool:
         return any(fnmatch.fnmatchcase(key, p) for p in self._skip)
@@ -377,48 +382,96 @@ class Redactor:
             return self._hasher.placeholder("VALUE", text)
         return "[REDACTED:VALUE]"
 
-    def _attributes(self, attrs: dict[str, Any], prefix: str, budget: Any) -> dict[str, Any]:
+    def _attributes(
+        self, attrs: dict[str, Any], prefix: str, budget: Any, *,
+        parent: str = "", depth: int = 1, inherited_keep: int | None = None,
+        skipped: bool = False,
+    ) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for key, value in attrs.items():
-            full = prefix + key
-            # Check the name first, with the library's own rules (credential names, PII in the
-            # name), whatever rule applies: a name that fails is never sent or used as a label.
-            name_ok = self._check_name(key, prefix, budget)
-            label = full if name_ok else prefix + REMOVED_NAME
-            rule = self._rule_for(key, full)
-            if rule == "drop":
-                self._count("drop", label)
-                continue
-            if not name_ok:
-                continue  # counted by _check_name
-            if rule in ("mask", "hash"):
-                out[key] = self._whole(rule, value)
-                self._count(rule, full)
-                continue
-            if rule == "keep" or self._skipped(key):
-                out[key] = value
-                continue
-            # One entry per call, so the name is the context for its value and each attribute
-            # gets its own size limit.
-            entry = {key: value}
-            result = self._redactor.redact_value(entry, budget=budget)
-            if result.disposition != "redacted":
-                reasons = result.metadata["reason_codes"]
-                if set(reasons) & _FAILURES:
-                    raise RedactionError(f"attribute could not be redacted ({', '.join(reasons)})")
-                self._count(f"removed ({', '.join(reasons)})", full)  # e.g. too large to scan
-                continue
-            self._record(entry, result.metadata, full, wrapped=True)
-            out.update(result.value)
+            path = f"{parent}.{key}" if parent else key
+            redacted = self._attribute(
+                key, value, prefix, path, budget, depth, inherited_keep, skipped,
+            )
+            if redacted is not _OMIT_ATTRIBUTE:
+                out[key] = redacted
         return out
+
+    def _attribute(
+        self, key: str, value: Any, prefix: str, path: str, budget: Any,
+        depth: int, inherited_keep: int | None, skipped: bool,
+    ) -> Any:
+        label = prefix + path
+        index, rule = self._rule_for(path, prefix, inherited_keep)
+        skipped = skipped or self._skipped(path)
+        keep = rule == "keep" or (rule is None and skipped)
+        walk_children = isinstance(value, dict) and bool(self._rules)
+        if rule is None and not keep and not walk_children:
+            return self._scan_attribute(key, value, prefix, label, budget)
+
+        # Check the original key before applying a rule or visiting its children.
+        if not self._check_name(key, prefix, budget):
+            return _OMIT_ATTRIBUTE
+        if rule == "drop":
+            self._count("drop", label)
+            return _OMIT_ATTRIBUTE
+        if rule in ("mask", "hash"):
+            self._count(rule, label)
+            return self._whole(rule, value)
+        return self._children(
+            value, prefix, path, budget, depth, index if rule == "keep" else None, skipped,
+        )
+
+    def _children(
+        self, value: Any, prefix: str, path: str, budget: Any,
+        depth: int, inherited_keep: int | None, skipped: bool,
+    ) -> Any:
+        if not isinstance(value, (dict, list)):
+            return value
+        if depth >= budget.max_depth:
+            self._count("removed (depth_exceeded)", prefix + path)
+            return _OMIT_ATTRIBUTE
+        if isinstance(value, dict):
+            return self._attributes(
+                value, prefix, budget, parent=path, depth=depth + 1,
+                inherited_keep=inherited_keep, skipped=skipped,
+            )
+        # Retain list values under an inherited keep or skip, while checking object keys.
+        out = []
+        for index, item in enumerate(value):
+            child = self._children(
+                item, prefix, f"{path}.{index}", budget, depth + 1, inherited_keep, skipped,
+            )
+            if child is not _OMIT_ATTRIBUTE:
+                out.append(child)
+        return out
+
+    def _scan_attribute(self, key: str, value: Any, prefix: str, label: str, budget: Any) -> Any:
+        entry = {key: value}
+        result = self._redactor.redact_value(entry, budget=budget)
+        if result.disposition != "redacted":
+            reasons = result.metadata["reason_codes"]
+            if set(reasons) & _FAILURES:
+                raise RedactionError(f"attribute could not be redacted ({', '.join(reasons)})")
+            if self._check_name(key, prefix, budget):
+                self._count(f"removed ({', '.join(reasons)})", label)
+            return _OMIT_ATTRIBUTE
+        if key in result.value:
+            self._record(entry, result.metadata, label, wrapped=True)
+            return result.value[key]
+        self._record(entry, result.metadata, prefix + REMOVED_NAME, wrapped=True)
+        return _OMIT_ATTRIBUTE
 
     def _check_name(self, key: str, prefix: str, budget: Any) -> bool:
         """True if the library keeps an attribute with this name; otherwise count the removal."""
         entry = {key: None}
         result = self._redactor.redact_value(entry, budget=budget)
         if result.disposition != "redacted":
-            reasons = ", ".join(result.metadata["reason_codes"])
-            raise RedactionError(f"attribute name could not be checked ({reasons})")
+            reasons = result.metadata["reason_codes"]
+            if set(reasons) & _FAILURES:
+                raise RedactionError(f"attribute name could not be checked ({', '.join(reasons)})")
+            self._count(f"removed ({', '.join(reasons)})", prefix + REMOVED_NAME)
+            return False
         if key in result.value:
             return True
         self._record(entry, result.metadata, prefix + REMOVED_NAME, wrapped=True)

@@ -5,12 +5,14 @@ client library, which takes a while on the first run; needs lumoz-redaction inst
 """
 
 import json
+import logging
 import unittest
+from unittest.mock import patch
 
 from google.protobuf.json_format import MessageToDict
 
 import phoenix_to_lumoz
-from redact import Redactor
+from redact import RedactionError, Redactor
 
 PII = ("jane@example.com", "hunter2", "bob@example.com", "219-09-9999")
 
@@ -65,9 +67,46 @@ class SerializedOtlp(unittest.TestCase):
         self.assertEqual(list(metadata), ["account_number"])
         self.assertTrue(metadata["account_number"].startswith("[REDACTED:VALUE:"))
 
+    def test_credential_subtrees_and_whole_object_rules(self):
+        def export(metadata, redactor):
+            span = rest_span()
+            span["attributes"] = {"metadata": json.dumps(metadata)}
+            otlp = phoenix_to_lumoz.to_otlp_span(span, redactor)
+            return {a["key"]: a["value"] for a in MessageToDict(otlp)["attributes"]}
+
+        metadata = {
+            "password": {"hint": "example"},
+            "a.b": "literal",
+            "a": {"b": "nested"},
+            "empty": {},
+            "list": [{"password": {"hint": "example"}, "note": "ok"}],
+        }
+        for redactor in (Redactor(), Redactor(attributes={"*": "keep"})):
+            with self.subTest(rules=redactor._rules):
+                attrs = export(metadata, redactor)
+                self.assertEqual(json.loads(attrs["metadata"]["stringValue"]), {
+                    "a.b": "literal", "a": {"b": "nested"}, "empty": {}, "list": [{"note": "ok"}],
+                })
+
+        self.assertNotIn("metadata", export(metadata, Redactor(attributes={"metadata": "drop"})))
+        redactor = Redactor(salt="test-salt-0123456789abcdef", attributes={"metadata": "hash"})
+        attrs = export(metadata, redactor)
+        self.assertEqual(attrs["metadata"]["stringValue"], redactor._whole("hash", metadata))
+
     def test_without_redactor_the_span_is_unchanged(self):
         payload = json.dumps(MessageToDict(phoenix_to_lumoz.to_otlp_span(rest_span())))
         self.assertIn("hunter2", payload)
+
+    def test_custom_regex_timeout_stops_export_with_the_logger_disabled(self):
+        from presidio_analyzer import pattern_recognizer
+
+        redactor = Redactor(patterns=[{"name": "employee", "regex": r"EMP-\d{6}"}], detectors=[])
+        span = rest_span()
+        span.update(name="", attributes={"record": "EMP-123456"}, events=[])
+        logger = logging.getLogger("presidio-analyzer")
+        with patch.object(logger, "disabled", True), patch.object(pattern_recognizer, "REGEX_TIMEOUT_SECONDS", 0):
+            with self.assertRaisesRegex(RedactionError, "detection_failed"):
+                phoenix_to_lumoz.to_otlp_span(span, redactor)
 
 
 if __name__ == "__main__":

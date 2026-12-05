@@ -442,6 +442,17 @@ class FailClosed(unittest.TestCase):
         self.assertEqual(out["attributes"], {"small": "ok"})
         self.assertEqual(r.counts[("removed (field_budget_exceeded)", "big")], 1)
 
+    def test_name_budgets_remove_only_the_attribute_with_a_neutral_label(self):
+        for limit, reason in (
+            ("FIELD_BYTES", "field_budget_exceeded"), ("SPAN_BYTES", "request_budget_exceeded"),
+        ):
+            with self.subTest(limit=limit), mock.patch.object(redact, limit, 14):
+                r = Redactor(attributes={"*": "keep"})
+                out = r.redact_span(span({"first": "fine", "bob@example.com": "hidden"}, name="op"))
+                self.assertEqual(out["attributes"], {"first": "fine"})
+                self.assertIn((f"removed ({reason})", redact.REMOVED_NAME), r.counts)
+                self.assertNotIn("bob@example.com", r.report())
+
     def test_unscannable_name_stops(self):
         with mock.patch.object(redact, "FIELD_BYTES", 3):
             with self.assertRaises(RedactionError):
