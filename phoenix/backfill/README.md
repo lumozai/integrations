@@ -21,7 +21,7 @@ cp .env.example .env    # then fill in your keys
 | `PHOENIX_API_KEY` | no | Only if your Phoenix server requires authentication |
 | `PHOENIX_COLLECTOR_ENDPOINT` | no | Phoenix URL. Default `http://localhost:6006` |
 | `OTEL_ENDPOINT` | no | Lumoz ingest endpoint. Default `https://api.lumoz.ai/proxy/v1/traces` |
-| `REDACT_SALT` | no | Salt for `hash` redaction (see [Redacting PII](#redacting-pii)) |
+| `REDACT_SALT` | no | With `--redact`, replace each value with a stable hashed code instead of a fixed placeholder. At least 16 bytes; keep it secret (see [Redacting PII](#redacting-pii)) |
 
 Values set in your shell override `.env`. Not sure your key and network work? Run [`connectivity/test_connectivity.py`](../../connectivity) first.
 
@@ -74,7 +74,6 @@ Try `--dry-run` first to read and convert without sending anything.
 | `--framework` | none | Library that produced the spans, e.g. `langchain`, `openai`, `google_adk`. See `--list-frameworks` |
 | `--allow-unknown-framework` | off | Accept a `--framework` that is not in the list |
 | `--redact` | off | Redact PII before sending. See [Redacting PII](#redacting-pii) |
-| `--redact-config` | none | YAML with custom patterns and per-attribute rules; implies `--redact` |
 | `--show-redactions` | off | Print what was redacted, with samples of the **original** text |
 | `--ignore-watermark` | off | Re-read the whole `--days` window instead of resuming |
 | `--dry-run` | off | Read and convert only; sends nothing and keeps the watermark |
@@ -93,64 +92,59 @@ Spans that reach Phoenix *after* the saved position has passed their start time 
 
 ## Redacting PII
 
-Redaction is **off by default**. Add `--redact` to remove personal data from spans on your machine, before they are sent:
+Redaction is **off by default**. Add `--redact` to remove personal data from spans on your machine, before they are sent.
+
+It uses the Lumoz redaction library, `lumoz-redaction`, which is not published yet. Until it is, install it into this project's environment from a Lumoz checkout. The library runs on patterns only: it downloads no language model and makes no network calls.
 
 ```bash
-uv run phoenix_to_lumoz.py --redact --dry-run --show-redactions   # preview first
-uv run phoenix_to_lumoz.py --redact                               # then send
+uv pip install -e <path to mvp>/platform-services/lumoz-redaction
+```
+
+`uv sync` removes packages that are not in `uv.lock`, including this one, so run the install again after `uv sync`. Use `uv run --no-sync` to keep it.
+
+```bash
+uv run --no-sync phoenix_to_lumoz.py --redact --dry-run --show-redactions   # preview first
+uv run --no-sync phoenix_to_lumoz.py --redact                               # then send
 ```
 
 ```
-Redacted 10 item(s) in 2 span(s):
-       1  credit_card  input.value
-       1  email        llm.input_messages.*.message.content
-       1  phone        metadata.note
+PII redaction: on (mask, settings e84948012570)
+...
+Redacted 11 item(s) in 2 span(s):
+       1  CREDIT_CARD      llm.input_messages.*.message.content
+       1  EMAIL_ADDRESS    llm.input_messages.*.message.content
+       1  PHONE_NUMBER     llm.input_messages.*.message.content
+       1  secret name      api_key
        ...
 Samples (these show the ORIGINAL text; do not share this output):
-  email        llm.input_messages.*.message.content: 'jane@example.com' -> [REDACTED:EMAIL]
+  EMAIL_ADDRESS    llm.input_messages.*.message.content: 'jane.doe@example.com' -> [REDACTED:EMAIL_ADDRESS]
+  SECRET           output.value: 'Bear…' -> [REDACTED:SECRET]
 ```
 
-**What it finds** (pattern matching, with checks to avoid obvious false positives):
+**What it finds:** email addresses, phone numbers with a `+` country code or with separators or parentheses, IPv4 and IPv6 addresses, payment cards that pass the Luhn check, US SSN, ITIN, passport, driver's licence and bank numbers, Indian PAN, GSTIN and passport numbers, IBANs, crypto wallet addresses, common API keys and tokens, and private keys. A bare run of digits is not treated as a phone number.
 
-| Detector | Matches |
-|---|---|
-| `email` | Email addresses |
-| `phone` | Numbers with a `+` country code, or with separators or parentheses, such as `(415) 555-0132` or `415-555-0132`. A bare run of digits is not treated as a phone number |
-| `ssn` | US Social Security numbers (`123-45-6789`) with invalid ranges rejected |
-| `credit_card` | 13–19 digit card numbers that pass the Luhn check |
-| `ip` | IPv4 and IPv6 addresses |
-| `secret` | Common API-key shapes (`sk-…`, `AKIA…`, `ghp_…`, `xox…-`, Google `AIza…`), JWTs and `Bearer` tokens |
+**How it handles each attribute:**
 
-It scans every text value: inputs and outputs, message contents, tool parameters, `metadata`, document text, events such as exception messages, the span name and the status message. Matches become `[REDACTED:EMAIL]` and so on. Numbers, IDs, timestamps and attribute names are not changed.
+- Every text value is scanned: inputs and outputs, message contents, tool parameters, `metadata` and other JSON values, `user.id` and `session.id`, event attributes such as exception messages, the span name and the status message. Each match becomes `[REDACTED:EMAIL_ADDRESS]` and so on. The attribute name helps detection: a card number under `payment.card_number` is found even without separators.
+- An attribute with a credential name, such as `api_key`, `password` or `token`, is removed.
+- An attribute whose name contains personal data is removed.
+- Left as-is: `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts.
 
-**Left as-is by default:** `user.id`, `session.id`, `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts. Add a rule in the config to change any of them.
+**Hash mode.** Set `REDACT_SALT` to a secret of at least 16 bytes, and each value becomes a stable code instead, such as `[REDACTED:EMAIL_ADDRESS:2a92beb963f6]`. The same value gets the same code everywhere, so traces from the same user still group together in Lumoz. Keep the salt secret and use the same one on every run: anyone with the salt can test guesses against a code. API keys and other secrets are always `[REDACTED:SECRET]`.
 
-### Config file
-
-`--redact-config redact.yaml` lets you add your own patterns, turn detectors off, and set rules for specific attributes. See [`redact.example.yaml`](redact.example.yaml):
-
-```yaml
-patterns:
-  - name: employee_id
-    regex: 'EMP-\d{6}'
-attributes:
-  metadata.customer_email: drop     # drop | mask | hash | keep
-  metadata.account_number: hash
-action: mask                        # mask or hash for detector matches
+```bash
+REDACT_SALT="$(openssl rand -hex 32)"   # generate once, then store it, e.g. in .env
 ```
-
-- `hash` replaces a value with a stable code such as `[EMAIL:3f9a1c0b2e]`, so the same person still groups together. Without a salt, hashes of guessable values (emails, phone numbers) can be reversed by trying candidates, so set `salt:` in the config or the `REDACT_SALT` variable.
-- Attribute rules use `*` wildcards on the attribute name and override the detectors and the default list above.
 
 ### Things to know
 
 - **Best effort, not a guarantee.** It does not find names, street addresses or other free-text identifiers. Run with `--dry-run --show-redactions` on your own data and review the output before sending.
-- **If redaction fails, nothing more is sent.** The script stops rather than send a span unredacted.
-- **Past runs are not re-redacted.** Spans already sent stay as they were sent. The script records the redaction settings with the saved position and warns when they change between runs.
-- **Redacted text in JSON.** A pattern can match inside a JSON string and change its value, but the structure stays valid.
-- `--show-redactions` prints the original text. Keep that output private.
+- **Nothing is sent unscanned.** An attribute too large to scan (over 4 MB) is removed and listed in the report. If the span name or status message cannot be scanned, or redaction fails, the script stops rather than send the span.
+- **Past runs are not re-redacted.** Spans already sent stay as they were sent. The script records a fingerprint of the redaction settings (including the salt, never the salt itself) with the saved position and warns when they change between runs.
+- **Redacted text in JSON.** A match inside a JSON value is replaced, and the JSON stays valid.
+- `--show-redactions` prints the original text, except secrets, which show only their first characters. Keep that output private.
 
-Tests: `uv run python -m unittest test_redact -v` (no network or Phoenix needed).
+Tests: `uv run --no-sync python -m unittest test_redact -v` (no network or Phoenix needed; needs the library installed).
 
 ## What is copied
 

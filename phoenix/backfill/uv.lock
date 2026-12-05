@@ -2232,7 +2232,6 @@ dependencies = [
     { name = "arize-phoenix" },
     { name = "httpx" },
     { name = "python-dotenv" },
-    { name = "pyyaml" },
 ]
 
 [package.metadata]
@@ -2240,7 +2239,6 @@ requires-dist = [
     { name = "arize-phoenix", specifier = "==20.26.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "python-dotenv", specifier = ">=1.0" },
-    { name = "pyyaml", specifier = ">=6.0" },
 ]
 
 [[package]]

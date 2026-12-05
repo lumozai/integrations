@@ -430,8 +430,8 @@ def main() -> None:
                     "Default: prompted when interactive, else left blank")
     ap.add_argument("--list-frameworks", action="store_true", help="print valid --framework names and exit")
     ap.add_argument("--allow-unknown-framework", action="store_true", help="accept a --framework not in the list")
-    ap.add_argument("--redact", action="store_true", help="redact PII (emails, phones, SSNs, cards, IPs, keys) before sending")
-    ap.add_argument("--redact-config", type=Path, help="YAML with custom patterns / per-attribute rules; implies --redact")
+    ap.add_argument("--redact", action="store_true", help="redact PII (emails, phones, cards, IPs, IDs, keys) before sending;\n"
+                    "set REDACT_SALT (16+ bytes) to replace each value with a stable hashed code instead")
     ap.add_argument("--show-redactions", action="store_true", help="print what was redacted, with samples of the ORIGINAL text")
     ap.add_argument("--endpoint", default=os.environ.get("OTEL_ENDPOINT", DEFAULT_LUMOZ_ENDPOINT))
     ap.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
@@ -466,18 +466,18 @@ def main() -> None:
     if args.framework is None and interactive:
         args.framework = choose_framework()  # offer the list
 
-    if interactive and not (args.redact or args.redact_config):
+    if interactive and not args.redact:
         args.redact = confirm("Redact PII before sending?", default=False)
     redactor: Optional[Redactor] = None
-    if args.redact or args.redact_config:
+    if args.show_redactions and not args.redact:
+        sys.exit("--show-redactions needs --redact")
+    if args.redact:
         try:
-            redactor = Redactor.from_config(args.redact_config)
+            redactor = Redactor(salt=os.environ.get("REDACT_SALT"))
         except ConfigError as e:
-            sys.exit(f"Redaction config error: {e}")
-        if redactor.unsalted_hash:
-            print("  note: hashing without a salt can be reversed by guessing; set REDACT_SALT (or 'salt:' in the config)")
+            sys.exit(f"Redaction setup error: {e}")
     redaction_id = redactor.settings_id if redactor else None
-    print(f"PII redaction: {'on (settings ' + redaction_id + ')' if redactor else 'off'}")
+    print(f"PII redaction: {f'on ({redactor.mode}, settings {redaction_id})' if redactor else 'off'}")
 
     now = datetime.now(timezone.utc)
     state = load_state(args.state_file)
