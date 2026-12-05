@@ -1,6 +1,6 @@
 """Tests for redact.py. Run: uv run python -m unittest test_redact -v   (no network, no Phoenix)
 
-Needs the lumoz-redaction library in the environment (see README, Redacting PII).
+Needs lumoz-utils in the environment (see README, Redacting PII).
 """
 
 import copy
@@ -459,7 +459,7 @@ class FailClosed(unittest.TestCase):
                 Redactor().redact_span(span(name="a long span name"))
 
     def test_detection_failure_on_one_attribute_stops(self):
-        from lumoz_redaction.recognizers import PatternEngine
+        from lumoz_utils.redaction.recognizers import PatternEngine
 
         real = PatternEngine.analyze
 
@@ -483,10 +483,10 @@ class FailClosed(unittest.TestCase):
             Redactor().redact_span({"attributes": "not a dict"})
 
     def test_missing_library_explains_how_to_install(self):
-        with mock.patch.dict("sys.modules", {"lumoz_redaction": None}):
+        with mock.patch.dict("sys.modules", {"lumoz_utils.redaction": None}):
             with self.assertRaises(ConfigError) as ctx:
                 Redactor()
-        self.assertIn("uv pip install -e", str(ctx.exception))
+        self.assertIn("uv pip install 'lumoz-utils @ git+", str(ctx.exception))
 
 
 if __name__ == "__main__":

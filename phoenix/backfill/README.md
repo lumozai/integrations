@@ -96,10 +96,10 @@ Spans that reach Phoenix *after* the saved position has passed their start time 
 
 Redaction is **off by default**. Add `--redact` to remove personal data from spans on your machine, before they are sent.
 
-It uses the Lumoz redaction library, `lumoz-redaction`, which is not published yet. Until it is, install it into this project's environment from a Lumoz checkout. The library runs on patterns only: it downloads no language model and makes no network calls.
+Install `lumoz-utils` into the backfill environment using Git credentials with read access to the private repository. Its redaction library uses patterns and runs without a language model or network calls.
 
 ```bash
-uv pip install -e <path to mvp>/platform-services/lumoz-redaction
+uv pip install 'lumoz-utils @ git+https://github.com/lumozai/lumoz-utils.git@v0.1.0'
 ```
 
 `uv sync` removes packages that are not in `uv.lock`, including this one, so run the install again after `uv sync`. Use `uv run --no-sync` to keep it.

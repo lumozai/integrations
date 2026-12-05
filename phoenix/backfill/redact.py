@@ -1,6 +1,6 @@
 """Client-side PII redaction for spans, applied before anything is sent to Lumoz.
 
-Uses the lumoz-redaction library. Best-effort pattern matching, not a compliance guarantee: it
+Uses redaction from lumoz-utils. Best-effort pattern matching, not a compliance guarantee: it
 finds emails, phone numbers, IP addresses, payment cards, US and Indian ID numbers, bank and
 crypto identifiers, API keys and private keys, plus any patterns you add. It does not find names
 or street addresses. Review a `--show-redactions` sample on your own data.
@@ -70,9 +70,9 @@ REMOVED_NAME = "<removed attribute name>"
 DEFAULT_PATTERN_SCORE = 0.85
 
 INSTALL_HINT = (
-    "Redaction needs the lumoz-redaction library, which is not published yet. Install it into this "
-    "project's environment from a Lumoz checkout:\n"
-    "  uv pip install -e <path to mvp>/platform-services/lumoz-redaction"
+    "Redaction needs lumoz-utils. Install it into this project's environment with GitHub access:\n"
+    "  uv pip install 'lumoz-utils @ git+https://github.com/lumozai/lumoz-utils.git@v0.1.0'\n"
+    "Then run the backfill with uv run --no-sync."
 )
 
 _FAILURES = {"detection_failed", "anonymization_failed"}
@@ -212,10 +212,10 @@ class Redactor:
         skip: Optional[list[str]] = None,
     ) -> None:
         try:
-            import lumoz_redaction
+            import lumoz_utils.redaction as redaction
         except ImportError:
             raise ConfigError(INSTALL_HINT) from None
-        self._lib = lumoz_redaction
+        self._lib = redaction
         if action not in ("mask", "hash"):
             raise ConfigError("action must be 'mask' or 'hash'")
         self._rules = dict(attributes or {})
@@ -240,16 +240,16 @@ class Redactor:
         if entities is not None:
             config["entities"] = entities
         try:
-            self._redactor = lumoz_redaction.Redactor.from_config(
+            self._redactor = redaction.Redactor.from_config(
                 config, hash_salt=salt if action == "hash" else None
             )
             # Whole-value `hash` rules need a hashing redactor even when matches are masked.
             self._hasher = (
                 self._redactor if action == "hash"
-                else lumoz_redaction.Redactor.from_config({"action": "hash"}, hash_salt=salt)
+                else redaction.Redactor.from_config({"action": "hash"}, hash_salt=salt)
                 if self.uses_hash else None
             )
-        except lumoz_redaction.ConfigError as e:
+        except redaction.ConfigError as e:
             raise ConfigError(str(e)) from None
         self.mode = action
         policy = self._redactor.policy
@@ -516,6 +516,6 @@ def _dist_version() -> Optional[str]:
     try:
         from importlib.metadata import version
 
-        return version("lumoz-redaction")
+        return version("lumoz-utils")
     except Exception:
         return None
