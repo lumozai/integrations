@@ -381,20 +381,22 @@ class Redactor:
         out: dict[str, Any] = {}
         for key, value in attrs.items():
             full = prefix + key
+            # Check the name first, with the library's own rules (credential names, PII in the
+            # name), whatever rule applies: a name that fails is never sent or used as a label.
+            name_ok = self._check_name(key, prefix, budget)
+            label = full if name_ok else prefix + REMOVED_NAME
             rule = self._rule_for(key, full)
             if rule == "drop":
-                self._count("drop", full)
+                self._count("drop", label)
                 continue
-            if rule in ("mask", "hash", "keep") or self._skipped(key):
-                # The value is not scanned, but the name still is: a name with PII is removed.
-                if self._name_has_pii(key, budget):
-                    self._count("PII in name", prefix + REMOVED_NAME)
-                    continue
-                if rule in ("mask", "hash"):
-                    out[key] = self._whole(rule, value)
-                    self._count(rule, full)
-                else:
-                    out[key] = value
+            if not name_ok:
+                continue  # counted by _check_name
+            if rule in ("mask", "hash"):
+                out[key] = self._whole(rule, value)
+                self._count(rule, full)
+                continue
+            if rule == "keep" or self._skipped(key):
+                out[key] = value
                 continue
             # One entry per call, so the name is the context for its value and each attribute
             # gets its own size limit.
@@ -406,16 +408,21 @@ class Redactor:
                     raise RedactionError(f"attribute could not be redacted ({', '.join(reasons)})")
                 self._count(f"removed ({', '.join(reasons)})", full)  # e.g. too large to scan
                 continue
-            removed_name = key not in result.value
-            self._record(entry, result.metadata, prefix + REMOVED_NAME if removed_name else full, wrapped=True)
+            self._record(entry, result.metadata, full, wrapped=True)
             out.update(result.value)
         return out
 
-    def _name_has_pii(self, key: str, budget: Any) -> bool:
-        analysis = self._redactor.scan_text(key, budget=budget)
-        if analysis.coverage != "complete":
-            raise RedactionError(f"attribute name could not be scanned ({', '.join(analysis.reason_codes)})")
-        return bool(analysis.results)
+    def _check_name(self, key: str, prefix: str, budget: Any) -> bool:
+        """True if the library keeps an attribute with this name; otherwise count the removal."""
+        entry = {key: None}
+        result = self._redactor.redact_value(entry, budget=budget)
+        if result.disposition != "redacted":
+            reasons = ", ".join(result.metadata["reason_codes"])
+            raise RedactionError(f"attribute name could not be checked ({reasons})")
+        if key in result.value:
+            return True
+        self._record(entry, result.metadata, prefix + REMOVED_NAME, wrapped=True)
+        return False
 
     def _record(self, original: Any, metadata: dict, label: str, *, wrapped: bool) -> None:
         for omission in metadata["omissions"]:

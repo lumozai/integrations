@@ -224,6 +224,30 @@ class Rules(unittest.TestCase):
                 self.assertEqual(list(out), ["ok"])
                 self.assertNotIn("jane@example.com", r.report())
 
+    def test_rules_never_export_credential_names(self):
+        for rule in ("keep", "mask", "hash"):
+            with self.subTest(rule):
+                r = Redactor(salt=SALT, attributes={"*": rule})
+                out = r.redact_span(span({"password": "hunter2", "ok": "y"}))["attributes"]
+                self.assertEqual(list(out), ["ok"])
+                self.assertEqual(r.counts[("secret name", "<removed attribute name>")], 1)
+
+    def test_skipped_attribute_with_credential_name_is_removed(self):
+        r = Redactor(skip=["*password*"])
+        self.assertEqual(r.redact_span(span({"db.password": "hunter2"}))["attributes"], {})
+
+    def test_drop_and_budget_reports_never_show_unchecked_names(self):
+        r = Redactor(attributes={"*": "drop"})
+        r.redact_span(span({"bob@example.com": "x", "plain": "y"}))
+        self.assertNotIn("bob@example.com", r.report())
+        self.assertIn("plain", r.report())
+        r = Redactor()
+        with mock.patch.object(redact, "FIELD_BYTES", 24):  # fits the names, not the values
+            r.redact_span(span({"bob@example.com": "x" * 40, "big": "x" * 40}, name="op"))
+        report = r.report()
+        self.assertNotIn("bob@example.com", report)
+        self.assertRegex(report, r"removed \(field_budget_exceeded\) +big")
+
     def test_event_rules_match_with_prefix(self):
         r = Redactor(attributes={"event.exception.message": "drop"})
         out = r.redact_span(span(events=[{"name": "e", "attributes": {"exception.message": "x", "k": "ok"}}]))

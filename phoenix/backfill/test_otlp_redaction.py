@@ -52,6 +52,19 @@ class SerializedOtlp(unittest.TestCase):
         self.assertEqual(metadata, {"contact": "[REDACTED:EMAIL_ADDRESS]", "note": "SSN [REDACTED:US_SSN]"})
         self.assertEqual(attrs["user.id"]["stringValue"], "[REDACTED:EMAIL_ADDRESS]")
 
+    def test_example_rules_apply_inside_decoded_metadata(self):
+        redactor = Redactor(salt="test-salt-0123456789abcdef", attributes={
+            "metadata.customer_email": "drop", "metadata.account_number": "hash", "*": "keep"})
+        span = rest_span()
+        span["attributes"] = {
+            "metadata": '{"customer_email": "x@example.com", "account_number": "ACCT-99", "password": "p1"}'
+        }
+        otlp = phoenix_to_lumoz.to_otlp_span(span, redactor)
+        attrs = {a["key"]: a["value"] for a in MessageToDict(otlp)["attributes"]}
+        metadata = json.loads(attrs["metadata"]["stringValue"])
+        self.assertEqual(list(metadata), ["account_number"])
+        self.assertTrue(metadata["account_number"].startswith("[REDACTED:VALUE:"))
+
     def test_without_redactor_the_span_is_unchanged(self):
         payload = json.dumps(MessageToDict(phoenix_to_lumoz.to_otlp_span(rest_span())))
         self.assertIn("hunter2", payload)

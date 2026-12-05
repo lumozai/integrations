@@ -56,10 +56,10 @@ DEFAULT_SCOPE = "phoenix-backfill"
 def load_phoenix() -> None:
     """Import the Phoenix client modules. Importing the phoenix package is slow (~20 s cold), so this runs
     only once a run is under way (not for --help or --list-frameworks) and says so."""
-    global load_json_strings, unflatten, encode_span_to_otlp, Span, SpanContext, SpanEvent, SpanKind, SpanStatusCode
+    global flatten, load_json_strings, unflatten, encode_span_to_otlp, Span, SpanContext, SpanEvent, SpanKind, SpanStatusCode
     set_phase("loading")
     print("Loading the Phoenix client library (slow on the first run) ...", flush=True)
-    from phoenix.trace.attributes import load_json_strings, unflatten
+    from phoenix.trace.attributes import flatten, load_json_strings, unflatten
     from phoenix.trace.otel import encode_span_to_otlp
     from phoenix.trace.schemas import Span, SpanContext, SpanEvent, SpanKind, SpanStatusCode
 
@@ -220,9 +220,12 @@ def to_otlp_span(api_span: dict[str, Any], redactor: Optional[Redactor] = None):
     """REST span -> OTLP Span proto, undoing the REST flattening.
 
     With a redactor, the span is redacted after Phoenix decodes its JSON-string attributes
-    (metadata, tool parameters, ...), so the scan sees exactly the values that are encoded."""
+    (metadata, tool parameters, ...), so the scan sees exactly the values that are encoded.
+    Phoenix's own flatten turns decoded objects into dotted names (metadata.customer_email), so
+    attribute rules apply inside them too; unflatten below rebuilds them."""
     attributes = dict(load_json_strings(api_span["attributes"].items()))
     if redactor:
+        attributes = dict(flatten(attributes, recurse_on_sequence=False))
         api_span = redactor.redact_span({**api_span, "attributes": attributes})
         attributes = api_span["attributes"]
     attributes = unflatten(attributes.items())
