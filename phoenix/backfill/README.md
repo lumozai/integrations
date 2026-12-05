@@ -21,7 +21,7 @@ cp .env.example .env    # then fill in your keys
 | `PHOENIX_API_KEY` | no | Only if your Phoenix server requires authentication |
 | `PHOENIX_COLLECTOR_ENDPOINT` | no | Phoenix URL. Default `http://localhost:6006` |
 | `OTEL_ENDPOINT` | no | Lumoz ingest endpoint. Default `https://api.lumoz.ai/proxy/v1/traces` |
-| `REDACT_SALT` | no | Salt for `hash` redaction (see [Redacting PII](#redacting-pii)) |
+| `REDACT_SALT` | no | Salt for `hash` redaction, at least 16 bytes. Default: generated once in `~/.lumoz/redact_salt` (see [Redacting PII](#redacting-pii)) |
 
 Values set in your shell override `.env`. Not sure your key and network work? Run [`connectivity/test_connectivity.py`](../../connectivity) first.
 
@@ -75,6 +75,7 @@ Try `--dry-run` first to read and convert without sending anything.
 | `--allow-unknown-framework` | off | Accept a `--framework` that is not in the list |
 | `--redact` | off | Redact PII before sending. See [Redacting PII](#redacting-pii) |
 | `--redact-config` | none | YAML with custom patterns and per-attribute rules; implies `--redact` |
+| `--hash` | off | Replace matches with stable hashed codes instead of placeholders; implies `--redact` |
 | `--show-redactions` | off | Print what was redacted, with samples of the **original** text |
 | `--ignore-watermark` | off | Re-read the whole `--days` window instead of resuming |
 | `--dry-run` | off | Read and convert only; sends nothing and keeps the watermark |
@@ -93,7 +94,9 @@ Spans that reach Phoenix *after* the saved position has passed their start time 
 
 ## Redacting PII
 
-Redaction is **off by default**. Add `--redact` to remove personal data from spans on your machine, before they are sent:
+Redaction is **off by default**. Add `--redact` to remove personal data from spans on your machine, before they are sent.
+
+`uv sync` installs `lumoz-utils` from PyPI. Its redaction library uses patterns and runs without a language model or network calls.
 
 ```bash
 uv run phoenix_to_lumoz.py --redact --dry-run --show-redactions   # preview first
@@ -101,29 +104,31 @@ uv run phoenix_to_lumoz.py --redact                               # then send
 ```
 
 ```
-Redacted 10 item(s) in 2 span(s):
-       1  credit_card  input.value
-       1  email        llm.input_messages.*.message.content
-       1  phone        metadata.note
+PII redaction: on (mask, settings e84948012570)
+...
+Redacted 11 item(s) in 2 span(s):
+       1  CREDIT_CARD      llm.input_messages.*.message.content
+       1  EMAIL_ADDRESS    llm.input_messages.*.message.content
+       1  PHONE_NUMBER     llm.input_messages.*.message.content
+       1  secret name      api_key
        ...
 Samples (these show the ORIGINAL text; do not share this output):
-  email        llm.input_messages.*.message.content: 'jane@example.com' -> [REDACTED:EMAIL]
+  EMAIL_ADDRESS    llm.input_messages.*.message.content: 'jane.doe@example.com' -> [REDACTED:EMAIL_ADDRESS]
+  SECRET           output.value: 'Bear…' -> [REDACTED:SECRET]
 ```
 
-**What it finds** (pattern matching, with checks to avoid obvious false positives):
+**What it finds:** email addresses, phone numbers with a `+` country code or with separators or parentheses, IPv4 and IPv6 addresses, payment cards that pass the Luhn check, US SSN, ITIN, passport, driver's licence and bank numbers, Indian PAN, GSTIN and passport numbers, IBANs, crypto wallet addresses, common API keys and tokens, and private keys. A bare run of digits is not treated as a phone number.
 
-| Detector | Matches |
-|---|---|
-| `email` | Email addresses |
-| `phone` | Numbers with a `+` country code, or with separators or parentheses, such as `(415) 555-0132` or `415-555-0132`. A bare run of digits is not treated as a phone number |
-| `ssn` | US Social Security numbers (`123-45-6789`) with invalid ranges rejected |
-| `credit_card` | 13–19 digit card numbers that pass the Luhn check |
-| `ip` | IPv4 and IPv6 addresses |
-| `secret` | Common API-key shapes (`sk-…`, `AKIA…`, `ghp_…`, `xox…-`, Google `AIza…`), JWTs and `Bearer` tokens |
+**How it handles each attribute:**
 
-It scans every text value: inputs and outputs, message contents, tool parameters, `metadata`, document text, events such as exception messages, the span name and the status message. Matches become `[REDACTED:EMAIL]` and so on. Numbers, IDs, timestamps and attribute names are not changed.
+- Every text value is scanned: inputs and outputs, message contents, tool parameters, `metadata` and other JSON values, `user.id` and `session.id`, event names and attributes such as exception messages, the span name and the status message. JSON-string attributes such as `metadata` are scanned after they are decoded, exactly as they will be sent. Each match becomes `[REDACTED:EMAIL_ADDRESS]` and so on. The attribute name helps detection: a card number under `payment.card_number` is found even without separators.
+- An attribute with a credential name, such as `api_key`, `password` or `token`, is removed.
+- An attribute whose name contains personal data is removed.
+- **Left as-is by default:** `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts. Add a rule in the config to change any of them. If `user.id` or `session.id` are opaque IDs, add `user.id: keep`.
 
-**Left as-is by default:** `user.id`, `session.id`, `openinference.span.kind`, MIME types, `llm.model_name`, `llm.provider`, `llm.system`, `llm.finish_reason`, `tool.name` and token counts. Add a rule in the config to change any of them.
+**Hash mode.** With `--hash` (or `action: hash` in the config), each match becomes a stable code instead, such as `[REDACTED:EMAIL_ADDRESS:2a92beb963f6]`. The same value gets the same code everywhere, so traces from the same user still group together in Lumoz. API keys and other secrets are always `[REDACTED:SECRET]`.
+
+The code is keyed with a salt, taken from the first of: `REDACT_SALT`, `salt:` in the config, or `~/.lumoz/redact_salt`. If none exists, the first hashing run generates a random salt into `~/.lumoz/redact_salt`, readable only by you, and says so. A salt file that other users can read is refused. Back that file up and use the same salt on every run and every machine: a different salt gives every value a different code. Keep it secret: anyone with the salt can test guesses against a code. The salt is never sent to Lumoz.
 
 ### Config file
 
@@ -132,25 +137,33 @@ It scans every text value: inputs and outputs, message contents, tool parameters
 ```yaml
 patterns:
   - name: employee_id
-    regex: 'EMP-\d{6}'
+    regex: 'EMP-\d{6}'               # ignores case
+recognizers:                         # Presidio's recognizer format, for scores and deny lists
+  - name: Codename recognizer
+    supported_entity: CODENAME
+    deny_list: [Project Phoenix]
 attributes:
   metadata.customer_email: drop     # drop | mask | hash | keep
   metadata.account_number: hash
 action: mask                        # mask or hash for detector matches
 ```
 
-- `hash` replaces a value with a stable code such as `[EMAIL:3f9a1c0b2e]`, so the same person still groups together. Without a salt, hashes of guessable values (emails, phone numbers) can be reversed by trying candidates, so set `salt:` in the config or the `REDACT_SALT` variable.
-- Attribute rules use `*` wildcards on the attribute name and override the detectors and the default list above.
+- `patterns` become placeholders named after the pattern, such as `[REDACTED:EMPLOYEE_ID]`. Regexes use Python regex syntax and ignore case, as in Presidio.
+- `recognizers` takes [Presidio's recognizer format](https://microsoft.github.io/presidio/analyzer/adding_recognizers/): `name`, `supported_entity`, `patterns` with a `score`, and `deny_list`. Presidio runs them as-is. Context words and languages other than English are not supported.
+- `detectors` picks the built-in detectors: `email`, `phone`, `ip`, `credit_card`, `ssn`, `us_ids`, `india_ids`, `iban`, `crypto` and `secret`. `secret` is always on.
+- Attribute rules use `*` wildcards on the attribute name, with or without the `event.` prefix for event attributes. Rules also reach fields inside JSON attributes such as `metadata`: `metadata.customer_email` matches the `customer_email` field of the decoded `metadata` object. The first matching rule wins, and rules override the detectors and the default list above. `mask` and `hash` replace the whole value with `[REDACTED:VALUE]` or `[REDACTED:VALUE:<code>]`. A `drop`, `mask` or `hash` rule on an object applies to the whole object. A `keep` rule also applies to descendants unless an earlier rule matches a child. Every original key is checked before its value is processed. A credential or PII key and its subtree are removed, including under `keep`, and the key is excluded from report labels.
+- `skip` adds attributes to leave untouched. Their names are still checked.
 
 ### Things to know
 
 - **Best effort, not a guarantee.** It does not find names, street addresses or other free-text identifiers. Run with `--dry-run --show-redactions` on your own data and review the output before sending.
-- **If redaction fails, nothing more is sent.** The script stops rather than send a span unredacted.
-- **Past runs are not re-redacted.** Spans already sent stay as they were sent. The script records the redaction settings with the saved position and warns when they change between runs.
-- **Redacted text in JSON.** A pattern can match inside a JSON string and change its value, but the structure stays valid.
-- `--show-redactions` prints the original text. Keep that output private.
+- **Nothing is sent unscanned.** An attribute too large to scan (over 4 MB) is removed and listed in the report. If the span name or status message cannot be scanned, or redaction fails, the script stops rather than send the span.
+- **Past runs are not re-redacted.** Spans already sent stay as they were sent. The script records a fingerprint of the redaction settings (including the salt, never the salt itself) with the saved position and warns when they change between runs.
+- **Redacted text in JSON.** A match inside a JSON value is replaced, and the JSON stays valid.
+- **Very dense values are slow.** A single value with thousands of matches, such as a tool result listing 4,000 email addresses, takes a few seconds to redact.
+- `--show-redactions` prints the original text, except secrets, which show only their first characters. Keep that output private.
 
-Tests: `uv run python -m unittest test_redact -v` (no network or Phoenix needed).
+Run `uv run python -m unittest test_redact test_otlp_redaction -v`. The tests run without a Phoenix server or network access after setup. `test_otlp_redaction` checks the serialized OTLP span using the Phoenix client library.
 
 ## What is copied
 

@@ -8,6 +8,7 @@ dependencies = [
     # package even though your Phoenix server runs elsewhere. Pinned: those modules are internal.
     "arize-phoenix==20.26.0",
     "httpx>=0.27",
+    "lumoz-utils==0.1.0",
     "python-dotenv>=1.0",
     "pyyaml>=6.0",
 ]

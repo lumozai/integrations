@@ -216,9 +216,16 @@ def _unix_nano(dt: datetime) -> int:
     return ((dt - _EPOCH) // timedelta(microseconds=1)) * 1000
 
 
-def to_otlp_span(api_span: dict[str, Any]):
-    """REST span -> OTLP Span proto, undoing the REST flattening."""
-    attributes = unflatten(load_json_strings(api_span["attributes"].items()))
+def to_otlp_span(api_span: dict[str, Any], redactor: Optional[Redactor] = None):
+    """REST span -> OTLP Span proto, undoing the REST flattening.
+
+    With a redactor, the span is redacted after Phoenix decodes its JSON-string attributes
+    (metadata, tool parameters, ...), so it can check the original keys and values."""
+    attributes = dict(load_json_strings(api_span["attributes"].items()))
+    if redactor:
+        api_span = redactor.redact_span({**api_span, "attributes": attributes})
+        attributes = api_span["attributes"]
+    attributes = unflatten(attributes.items())
     start, end = _dt(api_span["start_time"]), _dt(api_span["end_time"])
     span = Span(
         name=api_span["name"],
@@ -430,8 +437,10 @@ def main() -> None:
                     "Default: prompted when interactive, else left blank")
     ap.add_argument("--list-frameworks", action="store_true", help="print valid --framework names and exit")
     ap.add_argument("--allow-unknown-framework", action="store_true", help="accept a --framework not in the list")
-    ap.add_argument("--redact", action="store_true", help="redact PII (emails, phones, SSNs, cards, IPs, keys) before sending")
+    ap.add_argument("--redact", action="store_true", help="redact PII (emails, phones, cards, IPs, IDs, keys) before sending")
     ap.add_argument("--redact-config", type=Path, help="YAML with custom patterns / per-attribute rules; implies --redact")
+    ap.add_argument("--hash", action="store_true", help="replace each match with a stable hashed code instead of a\n"
+                    "placeholder; implies --redact. Salt: REDACT_SALT, the config, or ~/.lumoz/redact_salt")
     ap.add_argument("--show-redactions", action="store_true", help="print what was redacted, with samples of the ORIGINAL text")
     ap.add_argument("--endpoint", default=os.environ.get("OTEL_ENDPOINT", DEFAULT_LUMOZ_ENDPOINT))
     ap.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
@@ -466,18 +475,22 @@ def main() -> None:
     if args.framework is None and interactive:
         args.framework = choose_framework()  # offer the list
 
-    if interactive and not (args.redact or args.redact_config):
+    if args.redact_config or args.hash:
+        args.redact = True
+    if interactive and not args.redact:
         args.redact = confirm("Redact PII before sending?", default=False)
     redactor: Optional[Redactor] = None
-    if args.redact or args.redact_config:
+    if args.show_redactions and not args.redact:
+        sys.exit("--show-redactions needs --redact")
+    if args.redact:
         try:
-            redactor = Redactor.from_config(args.redact_config)
+            redactor, note = Redactor.from_config(args.redact_config, hash_mode=args.hash)
         except ConfigError as e:
             sys.exit(f"Redaction config error: {e}")
-        if redactor.unsalted_hash:
-            print("  note: hashing without a salt can be reversed by guessing; set REDACT_SALT (or 'salt:' in the config)")
+        if note:
+            print(f"  note: {note}")
     redaction_id = redactor.settings_id if redactor else None
-    print(f"PII redaction: {'on (settings ' + redaction_id + ')' if redactor else 'off'}")
+    print(f"PII redaction: {f'on ({redactor.mode}, settings {redaction_id})' if redactor else 'off'}")
 
     now = datetime.now(timezone.utc)
     state = load_state(args.state_file)
@@ -549,7 +562,7 @@ def main() -> None:
         print(f"  {'would send' if args.dry_run else 'sent'} {sent:,}{of} spans (through {last_ts})")
 
     for api_span in new_spans():
-        otlp_span = to_otlp_span(redactor.redact_span(api_span) if redactor else api_span)
+        otlp_span = to_otlp_span(api_span, redactor)
         size = otlp_span.ByteSize()
         if batch and batch_bytes + size > MAX_BATCH_BYTES:
             flush()  # flush the spans before this one; last_ts/ids_at_last still describe them
