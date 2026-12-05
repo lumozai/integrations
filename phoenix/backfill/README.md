@@ -96,17 +96,11 @@ Spans that reach Phoenix *after* the saved position has passed their start time 
 
 Redaction is **off by default**. Add `--redact` to remove personal data from spans on your machine, before they are sent.
 
-Install `lumoz-utils` into the backfill environment using Git credentials with read access to the private repository. Its redaction library uses patterns and runs without a language model or network calls.
+`uv sync` installs `lumoz-utils` from PyPI. Its redaction library uses patterns and runs without a language model or network calls.
 
 ```bash
-uv pip install 'lumoz-utils @ git+https://github.com/lumozai/lumoz-utils.git@v0.1.0'
-```
-
-`uv sync` removes packages that are not in `uv.lock`, including this one, so run the install again after `uv sync`. Use `uv run --no-sync` to keep it.
-
-```bash
-uv run --no-sync phoenix_to_lumoz.py --redact --dry-run --show-redactions   # preview first
-uv run --no-sync phoenix_to_lumoz.py --redact                               # then send
+uv run phoenix_to_lumoz.py --redact --dry-run --show-redactions   # preview first
+uv run phoenix_to_lumoz.py --redact                               # then send
 ```
 
 ```
@@ -169,7 +163,7 @@ action: mask                        # mask or hash for detector matches
 - **Very dense values are slow.** A single value with thousands of matches, such as a tool result listing 4,000 email addresses, takes a few seconds to redact.
 - `--show-redactions` prints the original text, except secrets, which show only their first characters. Keep that output private.
 
-Tests: `uv run --no-sync python -m unittest test_redact test_otlp_redaction -v` (no network or Phoenix server needed; needs the library installed). `test_otlp_redaction` checks the serialized OTLP span and loads the Phoenix client library, which is slow on the first run.
+Run `uv run python -m unittest test_redact test_otlp_redaction -v`. The tests run without a Phoenix server or network access after setup. `test_otlp_redaction` checks the serialized OTLP span using the Phoenix client library.
 
 ## What is copied
 

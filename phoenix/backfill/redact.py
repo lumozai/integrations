@@ -69,11 +69,7 @@ DEFAULT_SALT_FILE = Path.home() / ".lumoz" / "redact_salt"
 REMOVED_NAME = "<removed attribute name>"
 DEFAULT_PATTERN_SCORE = 0.85
 
-INSTALL_HINT = (
-    "Redaction needs lumoz-utils. Install it into this project's environment with GitHub access:\n"
-    "  uv pip install 'lumoz-utils @ git+https://github.com/lumozai/lumoz-utils.git@v0.1.0'\n"
-    "Then run the backfill with uv run --no-sync."
-)
+INSTALL_HINT = "Redaction needs lumoz-utils. Run uv sync from the phoenix/backfill directory."
 
 _FAILURES = {"detection_failed", "anonymization_failed"}
 _OMISSION_LABELS = {"credential_key": "secret name", "sensitive_key": "PII in name"}

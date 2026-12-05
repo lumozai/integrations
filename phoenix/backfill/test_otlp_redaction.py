@@ -1,7 +1,6 @@
 """Redaction checked on the serialized OTLP span, after Phoenix's own decoding and encoding.
 
-Run: uv run --no-sync python -m unittest test_otlp_redaction -v   (no network; loads the Phoenix
-client library, which takes a while on the first run; needs lumoz-utils installed)
+Run with uv run python -m unittest test_otlp_redaction -v.
 """
 
 import json

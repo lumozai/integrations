@@ -1,6 +1,6 @@
 """Tests for redact.py. Run: uv run python -m unittest test_redact -v   (no network, no Phoenix)
 
-Needs lumoz-utils in the environment (see README, Redacting PII).
+Run with uv run python -m unittest test_redact -v.
 """
 
 import copy
@@ -486,7 +486,7 @@ class FailClosed(unittest.TestCase):
         with mock.patch.dict("sys.modules", {"lumoz_utils.redaction": None}):
             with self.assertRaises(ConfigError) as ctx:
                 Redactor()
-        self.assertIn("uv pip install 'lumoz-utils @ git+", str(ctx.exception))
+        self.assertIn("uv sync", str(ctx.exception))
 
 
 if __name__ == "__main__":
