@@ -29,6 +29,7 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterator, Optional
 from urllib.parse import quote
@@ -47,6 +48,7 @@ DEFAULT_LUMOZ_ENDPOINT = "https://api.lumoz.ai/proxy/v1/traces"
 DEFAULT_STATE_FILE = Path.home() / ".lumoz" / "phoenix_backfill_state.json"
 DEFAULT_DAYS = 30
 DEFAULT_ENV = "phoenix"  # Lumoz environment when none is given
+MAX_SPANS_PER_RUN = 25000
 PAGE_SIZE = 500  # spans per Phoenix request (API max is 1000)
 BATCH_SIZE = 500  # max spans per Lumoz request
 MAX_BATCH_BYTES = 3 * 1024 * 1024  # starting size; a 413 ("Request Too Long") halves the batch and retries
@@ -425,7 +427,10 @@ def choose_project(names: list[str]) -> str:
 def main() -> None:
     # .env next to this script; variables already set in the environment take precedence
     load_dotenv(Path(__file__).resolve().parent / ".env", override=False)
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter,
+        epilog=f"Processes at most {MAX_SPANS_PER_RUN:,} spans per run.",
+    )
     ap.add_argument("--phoenix-url", default=os.environ.get("PHOENIX_COLLECTOR_ENDPOINT", DEFAULT_PHOENIX_URL))
     ap.add_argument("--project", help="Phoenix project name (prompted if omitted)")
     ap.add_argument("--app", help="Lumoz app / service.name (prompted if omitted; default: the Phoenix project name)")
@@ -437,19 +442,24 @@ def main() -> None:
                     "Default: prompted when interactive, else left blank")
     ap.add_argument("--list-frameworks", action="store_true", help="print valid --framework names and exit")
     ap.add_argument("--allow-unknown-framework", action="store_true", help="accept a --framework not in the list")
-    ap.add_argument("--redact", action="store_true", help="redact PII (emails, phones, cards, IPs, IDs, keys) before sending")
+    ap.add_argument("--redact", action=argparse.BooleanOptionalAction, default=None,
+                    help="redact PII (emails, phones, cards, IPs, IDs, keys) before sending (default: on)")
     ap.add_argument("--redact-config", type=Path, help="YAML with custom patterns / per-attribute rules; implies --redact")
     ap.add_argument("--hash", action="store_true", help="replace each match with a stable hashed code instead of a\n"
                     "placeholder; implies --redact. Salt: REDACT_SALT, the config, or ~/.lumoz/redact_salt")
     ap.add_argument("--show-redactions", action="store_true", help="print what was redacted, with samples of the ORIGINAL text")
     ap.add_argument("--endpoint", default=os.environ.get("OTEL_ENDPOINT", DEFAULT_LUMOZ_ENDPOINT))
     ap.add_argument("--state-file", type=Path, default=DEFAULT_STATE_FILE)
-    ap.add_argument("--ignore-watermark", action="store_true", help="re-read the full --days window")
+    ap.add_argument("--ignore-watermark", action="store_true", help="start at the beginning of the --days window")
     ap.add_argument("--dry-run", action="store_true", help="read and convert, send nothing, keep watermark")
     args = ap.parse_args()
     if args.list_frameworks:
         print_frameworks()
         return
+    if args.redact_config or args.hash:
+        if args.redact is False:
+            ap.error("--no-redact cannot be used with --redact-config or --hash")
+        args.redact = True
     if args.framework and not args.allow_unknown_framework:
         args.framework = validate_framework(args.framework)
 
@@ -475,13 +485,11 @@ def main() -> None:
     if args.framework is None and interactive:
         args.framework = choose_framework()  # offer the list
 
-    if args.redact_config or args.hash:
-        args.redact = True
-    if interactive and not args.redact:
-        args.redact = confirm("Redact PII before sending?", default=False)
+    if args.redact is None:
+        args.redact = confirm("Redact PII before sending?") if interactive else True
     redactor: Optional[Redactor] = None
     if args.show_redactions and not args.redact:
-        sys.exit("--show-redactions needs --redact")
+        sys.exit("--show-redactions requires redaction to be enabled")
     if args.redact:
         try:
             redactor, note = Redactor.from_config(args.redact_config, hash_mode=args.hash)
@@ -514,10 +522,12 @@ def main() -> None:
     window_cache: dict = {}  # filled only when Phoenix cannot sort, so the second pass skips the re-read
 
     def new_spans() -> Iterator[dict[str, Any]]:
-        for api_span in iter_phoenix_spans(client, project, start, now, window_cache):
-            if _dt(api_span["start_time"]) == start and api_span["context"]["span_id"] in seen:
-                continue
-            yield api_span
+        candidates = iter_phoenix_spans(client, project, start, now, window_cache)
+        unsent = (
+            span for span in candidates
+            if _dt(span["start_time"]) != start or span["context"]["span_id"] not in seen
+        )
+        return islice(unsent, MAX_SPANS_PER_RUN)
 
     if interactive and not args.yes and not args.dry_run:
         set_phase("counting")
@@ -579,6 +589,8 @@ def main() -> None:
         if len(batch) >= BATCH_SIZE:
             flush()
     flush()
+    if sent == MAX_SPANS_PER_RUN:
+        progress_end(f"Reached the {MAX_SPANS_PER_RUN:,}-span limit for this run.")
     if redactor:
         print(redactor.report(show_samples=args.show_redactions))
     print(f"Done: {sent} spans {'(dry run)' if args.dry_run else 'sent'}.")

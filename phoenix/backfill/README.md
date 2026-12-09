@@ -2,7 +2,7 @@
 
 Copy traces you already have in [Arize Phoenix](https://github.com/Arize-ai/phoenix) into Lumoz.
 
-The script reads spans from a Phoenix project, rebuilds them as the OpenTelemetry (OTLP) spans your application originally sent, and posts them to Lumoz. It remembers how far it got, so you can run it again later and it sends only what is new.
+The script reads spans from a Phoenix project, rebuilds them as the OpenTelemetry (OTLP) spans your application originally sent, and posts them to Lumoz. Each run processes up to 25,000 spans, oldest first. Run it again to continue from the last saved position.
 
 Use it to bring history into Lumoz when you start using Lumoz after Phoenix. To send **new** traces to both tools going forward, add a second exporter to your application instead — see the other examples in this repo.
 
@@ -44,6 +44,7 @@ Phoenix project (number or name): 1
 Lumoz app [travel-planner]:
 Lumoz env [phoenix]: prod
 Framework that emitted these spans (name, or Enter to skip): langchain
+Redact PII before sending? [Y/n]:
 Days of history to read [30]: 7
 travel-planner -> app=travel-planner env=prod: reading 2026-10-17T... .. 2026-10-24T...
 Counting what is new (nothing is sent yet) ...
@@ -73,18 +74,18 @@ Try `--dry-run` first to read and convert without sending anything.
 | `--days` | `30` | How far back to read |
 | `--framework` | none | Library that produced the spans, e.g. `langchain`, `openai`, `google_adk`. See `--list-frameworks` |
 | `--allow-unknown-framework` | off | Accept a `--framework` that is not in the list |
-| `--redact` | off | Redact PII before sending. See [Redacting PII](#redacting-pii) |
+| `--redact`, `--no-redact` | on | Enable or disable PII redaction before sending. See [Redacting PII](#redacting-pii) |
 | `--redact-config` | none | YAML with custom patterns and per-attribute rules; implies `--redact` |
 | `--hash` | off | Replace matches with stable hashed codes instead of placeholders; implies `--redact` |
 | `--show-redactions` | off | Print what was redacted, with samples of the **original** text |
-| `--ignore-watermark` | off | Re-read the whole `--days` window instead of resuming |
+| `--ignore-watermark` | off | Start at the beginning of the `--days` window |
 | `--dry-run` | off | Read and convert only; sends nothing and keeps the watermark |
 | `-y`, `--yes` | off | Skip the confirmation prompt |
 | `--phoenix-url` | `http://localhost:6006` | Phoenix server |
 | `--endpoint` | see above | Lumoz ingest endpoint |
 | `--state-file` | `~/.lumoz/phoenix_backfill_state.json` | Where progress is stored |
 
-If you leave out `--project`, `--app` or `--env`, the script asks for those and for the framework, whether to redact PII (default no), days and whether to resume. If you pass all three it runs without asking.
+If you leave out `--project`, `--app` or `--env`, the script asks for those and for the framework, whether to redact PII (default yes), days and whether to resume. If you pass all three it runs without asking.
 
 ## Resuming
 
@@ -94,13 +95,13 @@ Spans that reach Phoenix *after* the saved position has passed their start time 
 
 ## Redacting PII
 
-Redaction is **off by default**. Add `--redact` to remove personal data from spans on your machine, before they are sent.
+Redaction is **on by default**. The script masks personal data on your machine before sending spans. Use `--no-redact` to turn it off.
 
 `uv sync` installs `lumoz-utils` from PyPI. Its redaction library uses patterns and runs without a language model or network calls.
 
 ```bash
-uv run phoenix_to_lumoz.py --redact --dry-run --show-redactions   # preview first
-uv run phoenix_to_lumoz.py --redact                               # then send
+uv run phoenix_to_lumoz.py --dry-run --show-redactions   # preview first
+uv run phoenix_to_lumoz.py                               # then send
 ```
 
 ```
