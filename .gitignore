@@ -64,3 +64,6 @@ htmlcov/
 scripts/
 agent-pod.yaml
 
+
+#local MCP client config (may hold API keys)
+.mcp.json

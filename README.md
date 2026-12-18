@@ -52,6 +52,8 @@ Lumoz uses **OpenInference**, the open source SDK for LLM application tracing, e
 | Example | Description |
 |---------|-------------|
 | [travel-video-analyzer](google-adk/travel-video-analyzer) | Multi-agent app that analyzes travel videos using Claude Vision |
+| [travel-planner](google-adk/travel-planner) | Travel concierge in one FastAPI service — an orchestrator calls a RAG city-expert agent in-process, as one trace |
+| [multi-agent-http](google-adk/multi-agent-http) | The same concierge split into two FastAPI services, with trace context carried across the HTTP call |
 
 ### LangGraph
 
