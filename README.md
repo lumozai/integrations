@@ -41,6 +41,12 @@ Lumoz uses **OpenInference**, the open source SDK for LLM application tracing, e
 |---------|-------------|
 | [get-started](anthropic-sdk/get-started) | Minimal tool-calling agent — AGENT, TOOL, and LLM spans from one loop |
 
+### Amazon Bedrock AgentCore
+
+| Example | Description |
+|---------|-------------|
+| [travel-planner](bedrock-agentcore/travel-planner) | LangGraph travel concierge on AgentCore Runtime with Bedrock models: orchestrator plus a RAG city-expert agent, CloudFormation for the AWS setup, Lumoz key from Secrets Manager |
+
 ### Claude Agent SDK
 
 | Example | Description |

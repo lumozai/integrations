@@ -1,0 +1,478 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Lumoz travel planner on Amazon Bedrock AgentCore Runtime - ECR repository, runtime execution role,
+  ARM64 CodeBuild project, and least-privilege deployer and invoker roles.
+
+Parameters:
+  AgentName:
+    Type: String
+    Default: lumoz_travel_planner
+    AllowedPattern: "[a-zA-Z][a-zA-Z0-9_]{0,47}"
+    Description: AgentCore Runtime name (letters, digits, underscores).
+  RepositoryName:
+    Type: String
+    Default: lumoz-travel-planner
+    Description: ECR repository for the agent image.
+  DeployerPrincipalArn:
+    Type: String
+    Description: IAM user or role allowed to assume the deployer role (builds, pushes and deploys).
+  InvokerPrincipalArn:
+    Type: String
+    Default: ""
+    Description: IAM user or role allowed to assume the invoke-only role. Empty means DeployerPrincipalArn.
+  LumozSecretPrefix:
+    Type: String
+    Default: lumoz-travel-planner/
+    Description: Secrets Manager name prefix the runtime may read (Lumoz API key).
+
+Conditions:
+  InvokerIsDeployer: !Equals [!Ref InvokerPrincipalArn, ""]
+
+Resources:
+  AgentRepository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Ref RepositoryName
+      EmptyOnDelete: true
+      ImageTagMutability: IMMUTABLE
+      ImageScanningConfiguration:
+        ScanOnPush: true
+      EncryptionConfiguration:
+        EncryptionType: AES256
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules":[{"rulePriority":1,"description":"Keep the 30 newest images",
+            "selection":{"tagStatus":"any","countType":"imageCountMoreThan","countNumber":30},
+            "action":{"type":"expire"}}]}
+      Tags:
+        - Key: project
+          Value: lumoz-travel-planner
+
+  # Role AgentCore Runtime assumes to run the agent container.
+  RuntimeExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: LumozTravelPlannerRuntimeRole
+      Description: Execution role for the Lumoz travel planner on AgentCore Runtime
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AssumeRolePolicy
+            Effect: Allow
+            Principal:
+              Service: bedrock-agentcore.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*
+      Policies:
+        - PolicyName: runtime
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ECRImageAccess
+                Effect: Allow
+                Action:
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource:
+                  - !GetAtt AgentRepository.Arn
+              - Sid: ECRTokenAccess
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: LogGroups
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:CreateLogGroup
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*
+              - Sid: LogResourcePolicy
+                Effect: Allow
+                Action: logs:PutResourcePolicy
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/${AgentName}-*
+              - Sid: DescribeLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:*
+              - Sid: LogStreams
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:log-stream:*
+              - Sid: XRay
+                Effect: Allow
+                Action:
+                  - xray:PutTraceSegments
+                  - xray:PutTelemetryRecords
+                  - xray:GetSamplingRules
+                  - xray:GetSamplingTargets
+                Resource: "*"
+              - Sid: Metrics
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: bedrock-agentcore
+              - Sid: GetAgentAccessToken
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:GetWorkloadAccessToken
+                  - bedrock-agentcore:GetWorkloadAccessTokenForJWT
+                  - bedrock-agentcore:GetWorkloadAccessTokenForUserId
+                Resource:
+                  - !Sub arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default
+                  - !Sub arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:workload-identity-directory/default/workload-identity/${AgentName}-*
+              - Sid: BedrockModelInvocation
+                Effect: Allow
+                Action:
+                  - bedrock:InvokeModel
+                  - bedrock:InvokeModelWithResponseStream
+                Resource:
+                  - arn:aws:bedrock:*::foundation-model/*
+                  - !Sub arn:aws:bedrock:${AWS::Region}:${AWS::AccountId}:*
+              - Sid: LumozApiKey
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${LumozSecretPrefix}*
+      Tags:
+        - Key: project
+          Value: lumoz-travel-planner
+
+  # S3 bucket the deployer uploads source zips to; CodeBuild reads them.
+  BuildSourceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub lumoz-travel-planner-build-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-sources
+            Status: Enabled
+            ExpirationInDays: 30
+      Tags:
+        - Key: project
+          Value: lumoz-travel-planner
+
+  BuildSourceBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BuildSourceBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt BuildSourceBucket.Arn
+              - !Sub ${BuildSourceBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  BuildLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/codebuild/lumoz-travel-planner-build
+      RetentionInDays: 30
+
+  # Role CodeBuild assumes to read the source zip, build the ARM64 image and push it to ECR.
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: LumozTravelPlannerBuildRole
+      Description: CodeBuild role that builds the agent image and pushes it to ECR
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: build
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub ${BuildLogGroup.Arn}
+              - Sid: ReadSource
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: !Sub ${BuildSourceBucket.Arn}/*
+              - Sid: SourceBucketLocation
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:GetBucketAcl
+                Resource: !GetAtt BuildSourceBucket.Arn
+              - Sid: ECRLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: ECRPush
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                Resource:
+                  - !GetAtt AgentRepository.Arn
+      Tags:
+        - Key: project
+          Value: lumoz-travel-planner
+
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: lumoz-travel-planner-build
+      Description: Build the agent image natively on ARM64 and push it to ECR
+      ServiceRole: !GetAtt BuildRole.Arn
+      TimeoutInMinutes: 30
+      QueuedTimeoutInMinutes: 60
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Environment:
+        Type: ARM_CONTAINER
+        ComputeType: BUILD_GENERAL1_SMALL
+        Image: aws/codebuild/amazonlinux-aarch64-standard:3.0
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: REPO_URI
+            Value: !GetAtt AgentRepository.RepositoryUri
+          - Name: IMAGE_TAG
+            Value: set-at-start-build
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: !Ref BuildLogGroup
+      Source:
+        Type: S3
+        Location: !Sub ${BuildSourceBucket}/placeholder.zip
+        BuildSpec: |
+          version: 0.2
+          phases:
+            pre_build:
+              commands:
+                - test "$IMAGE_TAG" != "set-at-start-build" || { echo "IMAGE_TAG must be set at start-build"; exit 1; }
+                - docker info >/dev/null 2>&1 || (nohup /usr/local/bin/dockerd --host=unix:///var/run/docker.sock >/tmp/dockerd.log 2>&1 &)
+                - timeout 30 sh -c "until docker info >/dev/null 2>&1; do sleep 1; done"
+                - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "${REPO_URI%%/*}"
+            build:
+              commands:
+                - uname -m
+                - docker build -t "$REPO_URI:$IMAGE_TAG" .
+                - docker image inspect "$REPO_URI:$IMAGE_TAG" --format '{{.Architecture}}'
+            post_build:
+              commands:
+                - test "$CODEBUILD_BUILD_SUCCEEDING" = "1" || exit 1
+                - docker push "$REPO_URI:$IMAGE_TAG"
+      Tags:
+        - Key: project
+          Value: lumoz-travel-planner
+
+  # Role a person or a CI system assumes to build the image and deploy the runtime.
+  DeployerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: LumozTravelPlannerDeployerRole
+      Description: Push the agent image to ECR and create or update the AgentCore Runtime
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref DeployerPrincipalArn
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: Identity
+                Effect: Allow
+                Action: sts:GetCallerIdentity
+                Resource: "*"
+              - Sid: ECRLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: ECRPushPull
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:DescribeImages
+                  - ecr:ListImages
+                  - ecr:DescribeRepositories
+                  - ecr:DescribeImageScanFindings
+                Resource:
+                  - !GetAtt AgentRepository.Arn
+              - Sid: AgentCoreRuntimeDeploy
+                Effect: Allow
+                Action:
+                  - bedrock-agentcore:CreateAgentRuntime
+                  - bedrock-agentcore:UpdateAgentRuntime
+                  - bedrock-agentcore:GetAgentRuntime
+                  - bedrock-agentcore:DeleteAgentRuntime
+                  - bedrock-agentcore:ListAgentRuntimeVersions
+                  - bedrock-agentcore:CreateAgentRuntimeEndpoint
+                  - bedrock-agentcore:UpdateAgentRuntimeEndpoint
+                  - bedrock-agentcore:GetAgentRuntimeEndpoint
+                  - bedrock-agentcore:DeleteAgentRuntimeEndpoint
+                  - bedrock-agentcore:ListAgentRuntimeEndpoints
+                  - bedrock-agentcore:InvokeAgentRuntime
+                  - bedrock-agentcore:CreateWorkloadIdentity
+                  - bedrock-agentcore:GetWorkloadIdentity
+                  - bedrock-agentcore:UpdateWorkloadIdentity
+                  - bedrock-agentcore:DeleteWorkloadIdentity
+                  - bedrock-agentcore:TagResource
+                  - bedrock-agentcore:UntagResource
+                  - bedrock-agentcore:ListTagsForResource
+                Resource: !Sub arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:*
+              - Sid: AgentCoreList
+                Effect: Allow
+                Action: bedrock-agentcore:ListAgentRuntimes
+                Resource: "*"
+              - Sid: PassExecutionRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt RuntimeExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: bedrock-agentcore.amazonaws.com
+              - Sid: ReadExecutionRole
+                Effect: Allow
+                Action: iam:GetRole
+                Resource: !GetAtt RuntimeExecutionRole.Arn
+              - Sid: AgentCoreServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource:
+                  - arn:aws:iam::*:role/aws-service-role/runtime-identity.bedrock-agentcore.amazonaws.com/AWSServiceRoleForBedrockAgentCoreRuntimeIdentity
+                  - arn:aws:iam::*:role/aws-service-role/runtime-instances.bedrock-agentcore.amazonaws.com/AWSServiceRoleForBedrockAgentCoreRuntimeInstances
+                Condition:
+                  StringLike:
+                    iam:AWSServiceName:
+                      - runtime-identity.bedrock-agentcore.amazonaws.com
+                      - runtime-instances.bedrock-agentcore.amazonaws.com
+              - Sid: ReadRuntimeLogs
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogStreams
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                  - logs:StartQuery
+                  - logs:GetQueryResults
+                  - logs:StartLiveTail
+                Resource:
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*
+                  - !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/bedrock-agentcore/runtimes/*:*
+              - Sid: DescribeLogGroups
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+              - Sid: UploadBuildSource
+                Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${BuildSourceBucket.Arn}/*
+              - Sid: RunBuilds
+                Effect: Allow
+                Action:
+                  - codebuild:StartBuild
+                  - codebuild:BatchGetBuilds
+                  - codebuild:StopBuild
+                Resource: !GetAtt BuildProject.Arn
+              - Sid: ReadBuildLogs
+                Effect: Allow
+                Action:
+                  - logs:GetLogEvents
+                  - logs:FilterLogEvents
+                Resource: !Sub ${BuildLogGroup.Arn}
+      Tags:
+        - Key: project
+          Value: lumoz-travel-planner
+
+  # Role a client assumes to call the agent. It can only invoke this runtime.
+  InvokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: LumozTravelPlannerInvokerRole
+      Description: Invoke the travel planner on AgentCore Runtime only - no deploy, build or model access
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If [InvokerIsDeployer, !Ref DeployerPrincipalArn, !Ref InvokerPrincipalArn]
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: invoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeAgent
+                Effect: Allow
+                Action: bedrock-agentcore:InvokeAgentRuntime
+                Resource:
+                  - !Sub arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${AgentName}-*
+                  - !Sub arn:aws:bedrock-agentcore:${AWS::Region}:${AWS::AccountId}:runtime/${AgentName}-*/runtime-endpoint/*
+      Tags:
+        - Key: project
+          Value: lumoz-travel-planner
+
+Outputs:
+  AgentName:
+    Value: !Ref AgentName
+  RepositoryName:
+    Value: !Ref RepositoryName
+  RepositoryUri:
+    Value: !GetAtt AgentRepository.RepositoryUri
+  BuildProjectName:
+    Value: !Ref BuildProject
+  BuildSourceBucketName:
+    Value: !Ref BuildSourceBucket
+  RuntimeExecutionRoleArn:
+    Value: !GetAtt RuntimeExecutionRole.Arn
+  DeployerRoleArn:
+    Value: !GetAtt DeployerRole.Arn
+  InvokerRoleArn:
+    Value: !GetAtt InvokerRole.Arn

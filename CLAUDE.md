@@ -10,6 +10,7 @@ Public repository of runnable examples showing how to instrument AI agents with 
 |---|---|
 | `connectivity/` | Pre-flight API key and network check. No dependencies. First thing a customer runs. |
 | `langgraph/` | LangGraph via `LangChainInstrumentor` auto-instrumentation |
+| `bedrock-agentcore/` | LangGraph deployed to Amazon Bedrock AgentCore Runtime, with CloudFormation setup and the Lumoz key in Secrets Manager |
 | `google-adk/` | Google ADK, single-process and multi-agent over HTTP |
 | `mastra/` | Mastra in TypeScript, including per-subtenant exporter isolation |
 | `phoenix/backfill/` | Utility that copies existing Arize Phoenix traces into Lumoz, with a resumable watermark per project, app, and env |
